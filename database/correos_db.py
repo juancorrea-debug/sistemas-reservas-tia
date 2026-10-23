@@ -1,0 +1,178 @@
+"""
+Etapa 1 del envío de correos: tablas nuevas en la base de datos.
+
+Este archivo SOLO agrega tablas nuevas. No modifica ni borra
+clientes, espacios, reservas, pagos ni el historial existente.
+"""
+
+import sqlite3
+from datetime import datetime
+
+from database.database import conectar, DATABASE_DIR, DATABASE_FILE
+
+
+# Carpeta donde se guardan los respaldos de la base de datos.
+CARPETA_RESPALDOS = DATABASE_DIR / "respaldos"
+
+# Tablas que crea esta etapa.
+TABLAS_CORREO = (
+    "configuracion_correo",
+    "plantillas_correo",
+    "envios_correo",
+)
+
+
+def _tablas_existentes(conexion):
+    """Devuelve los nombres de las tablas que ya existen."""
+
+    filas = conexion.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'"
+    ).fetchall()
+
+    return {fila[0] for fila in filas}
+
+
+def crear_respaldo(motivo):
+    """
+    Copia reservas.db a la carpeta database\\respaldos.
+
+    Usa la función de respaldo propia de SQLite, que genera una
+    copia consistente aunque la base esté abierta.
+    Devuelve la ruta del respaldo creado.
+    """
+
+    CARPETA_RESPALDOS.mkdir(parents=True, exist_ok=True)
+
+    marca = datetime.now().strftime("%Y%m%d_%H%M%S")
+    destino = CARPETA_RESPALDOS / f"reservas_{marca}_{motivo}.db"
+
+    origen = sqlite3.connect(DATABASE_FILE)
+    copia = sqlite3.connect(destino)
+
+    try:
+        origen.backup(copia)
+    finally:
+        copia.close()
+        origen.close()
+
+    return destino
+
+
+def inicializar_tablas_correos():
+    """
+    Crea las tablas de correo si todavía no existen.
+
+    - Si ya existen todas, no hace nada (no crea respaldos extra).
+    - Si falta alguna, primero hace un respaldo y después las crea.
+    - Es seguro ejecutarla cada vez que se abre la aplicación.
+    """
+
+    conexion = conectar()
+
+    try:
+        existentes = _tablas_existentes(conexion)
+    finally:
+        conexion.close()
+
+    if all(tabla in existentes for tabla in TABLAS_CORREO):
+        return None
+
+    # Respaldo ANTES de cambiar la estructura.
+    ruta_respaldo = crear_respaldo("antes_correos")
+
+    conexion = conectar()
+
+    try:
+        conexion.executescript("""
+            -- Datos del remitente. Solo puede existir UNA fila (id = 1).
+            -- La contraseña NO se guarda aquí: irá en el almacén
+            -- de credenciales de Windows (etapa 2).
+            CREATE TABLE IF NOT EXISTS configuracion_correo (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                correo_remitente TEXT NOT NULL DEFAULT '',
+                nombre_remitente TEXT NOT NULL DEFAULT '',
+                servidor_smtp TEXT NOT NULL DEFAULT 'smtp.gmail.com',
+                puerto INTEGER NOT NULL DEFAULT 587,
+                seguridad TEXT NOT NULL DEFAULT 'STARTTLS'
+                    CHECK (seguridad IN ('STARTTLS', 'SSL')),
+                actualizado_en TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+
+            -- Textos editables de cada tipo de mensaje.
+            CREATE TABLE IF NOT EXISTS plantillas_correo (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tipo TEXT NOT NULL UNIQUE,
+                asunto TEXT NOT NULL,
+                mensaje TEXT NOT NULL,
+                despedida TEXT NOT NULL DEFAULT '',
+                firma TEXT NOT NULL DEFAULT '',
+                actualizado_en TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+
+            -- Registro de cada intento de envío.
+            -- Sin clave foránea a reservas a propósito: la aplicación
+            -- borra reservas al archivar eventos, y el historial de
+            -- correos debe conservarse igualmente.
+            CREATE TABLE IF NOT EXISTS envios_correo (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                reserva_id INTEGER,
+                codigo_reserva TEXT NOT NULL,
+                cliente_nombre TEXT NOT NULL DEFAULT '',
+                destinatario TEXT NOT NULL DEFAULT '',
+                tipo TEXT NOT NULL,
+                automatico INTEGER NOT NULL DEFAULT 0
+                    CHECK (automatico IN (0, 1)),
+                estado TEXT NOT NULL DEFAULT 'pendiente'
+                    CHECK (estado IN ('pendiente', 'enviado', 'fallido')),
+                error TEXT,
+                creado_en TEXT DEFAULT CURRENT_TIMESTAMP,
+                actualizado_en TEXT DEFAULT CURRENT_TIMESTAMP
+            );
+
+            -- Candado contra duplicados: solo puede existir UN envío
+            -- automático por reserva y tipo de mensaje.
+            CREATE UNIQUE INDEX IF NOT EXISTS
+                idx_envio_automatico_unico
+            ON envios_correo (codigo_reserva, tipo)
+            WHERE automatico = 1;
+        """)
+
+        # Fila inicial de configuración (vacía, para completar luego).
+        conexion.execute(
+            "INSERT OR IGNORE INTO configuracion_correo (id) VALUES (1)"
+        )
+
+        # Plantilla inicial de la confirmación de pago total.
+        conexion.execute(
+            """
+            INSERT OR IGNORE INTO plantillas_correo
+                (tipo, asunto, mensaje, despedida, firma)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                "confirmacion_pago_total",
+                "Reserva confirmada {codigo_reserva}",
+                "Hola {nombre_cliente},\n\n"
+                "Recibimos el pago total de tu reserva y quedó "
+                "confirmada.\n\n"
+                "Código de reserva: {codigo_reserva}\n"
+                "Espacio: {espacio}\n"
+                "Fecha del evento: {fecha_evento}\n"
+                "Monto total: {monto_total}\n"
+                "Total pagado: {total_pagado}\n"
+                "Saldo pendiente: {saldo}",
+                "¡Gracias por confiar en nosotros!",
+                "Equipo de reservas",
+            ),
+        )
+
+        conexion.commit()
+
+    except Exception:
+        conexion.rollback()
+        raise
+
+    finally:
+        conexion.close()
+
+    return ruta_respaldo

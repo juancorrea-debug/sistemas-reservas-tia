@@ -1,0 +1,886 @@
+"""
+Etapa 3 del envío de correos: armar el mensaje y enviarlo por SMTP.
+
+Este módulo NO toca la interfaz gráfica ni cambia reservas o pagos:
+solo lee datos, reemplaza variables y envía. La interfaz y el envío
+automático al pagar llegarán en etapas siguientes.
+"""
+
+import re
+import smtplib
+import socket
+import sqlite3
+import ssl
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from email.utils import formataddr
+
+from database.correos_dominio import revisar_correo
+from database.database import conectar
+from database.correos_config import (
+    ErrorAlmacenContrasena,
+    correo_valido,
+    obtener_configuracion_correo,
+    obtener_contrasena,
+)
+
+
+TIPO_CONFIRMACION = "confirmacion_pago_total"
+
+# Segundos máximos de espera al conectar o hablar con el servidor.
+TIEMPO_ESPERA = 20
+
+# Variables que se pueden escribir entre llaves en el asunto y el mensaje.
+VARIABLES_VALIDAS = (
+    "nombre_cliente",
+    "codigo_reserva",
+    "fecha_evento",
+    "espacio",
+    "monto_total",
+    "total_pagado",
+    "saldo",
+)
+
+# Datos inventados para la vista previa y el correo de prueba.
+VARIABLES_EJEMPLO = {
+    "nombre_cliente": "María Pérez",
+    "codigo_reserva": "RES-20261231-ABC123",
+    "fecha_evento": "31/12/2026",
+    "espacio": "Salón Principal",
+    "monto_total": "$150.000",
+    "total_pagado": "$150.000",
+    "saldo": "$0",
+}
+
+# Busca textos con forma {algo}, sin llaves dentro.
+PATRON_VARIABLE = re.compile(r"\{([^{}]*)\}")
+
+
+class ErrorEnvioCorreo(Exception):
+    """Error al preparar o enviar un correo, con mensaje claro."""
+
+
+# --------------------------------------------------
+# FORMATO
+# --------------------------------------------------
+
+
+def formatear_pesos(monto):
+    """150000 -> $150.000 (igual que en el resto de la aplicación)."""
+    return f"${int(monto):,}".replace(",", ".")
+
+
+def formatear_fecha(fecha_texto):
+    """'2026-12-31' -> '31/12/2026'. Si no se entiende, la deja igual."""
+    try:
+        return datetime.strptime(fecha_texto, "%Y-%m-%d").strftime(
+            "%d/%m/%Y"
+        )
+    except (TypeError, ValueError):
+        return fecha_texto or ""
+
+
+# --------------------------------------------------
+# DATOS DE LA RESERVA Y PLANTILLA
+# --------------------------------------------------
+
+
+def obtener_datos_reserva(reserva_id):
+    """
+    Lee de la base de datos todo lo necesario de una reserva.
+
+    Devuelve un diccionario con:
+      - datos numéricos y de estado (para las verificaciones previas
+        al envío automático, etapa 6),
+      - 'variables': los textos ya formateados para el mensaje.
+    """
+
+    conexion = conectar()
+
+    try:
+        fila = conexion.execute(
+            """
+            SELECT r.id, r.codigo_reserva, r.fecha_evento,
+                   r.monto_total, r.estado,
+                   c.nombre, c.correo,
+                   e.nombre,
+                   (SELECT COALESCE(SUM(p.monto), 0)
+                    FROM pagos p
+                    WHERE p.reserva_id = r.id)
+            FROM reservas r
+            JOIN clientes c ON c.id = r.cliente_id
+            JOIN espacios e ON e.id = r.espacio_id
+            WHERE r.id = ?
+            """,
+            (reserva_id,),
+        ).fetchone()
+
+    finally:
+        conexion.close()
+
+    if fila is None:
+        raise ValueError("La reserva no existe.")
+
+    (
+        id_reserva, codigo, fecha_evento, monto_total, estado,
+        cliente_nombre, cliente_correo, espacio_nombre, total_pagado,
+    ) = fila
+
+    saldo = monto_total - total_pagado
+
+    return {
+        "reserva_id": id_reserva,
+        "codigo_reserva": codigo,
+        "estado": estado,
+        "correo_cliente": (cliente_correo or "").strip(),
+        "cliente_nombre": cliente_nombre,
+        "monto_total": monto_total,
+        "total_pagado": total_pagado,
+        "saldo": saldo,
+        "variables": {
+            "nombre_cliente": cliente_nombre,
+            "codigo_reserva": codigo or "",
+            "fecha_evento": formatear_fecha(fecha_evento),
+            "espacio": espacio_nombre,
+            "monto_total": formatear_pesos(monto_total),
+            "total_pagado": formatear_pesos(total_pagado),
+            "saldo": formatear_pesos(saldo),
+        },
+    }
+
+
+def obtener_plantilla(tipo=TIPO_CONFIRMACION):
+    """Lee el asunto, mensaje, despedida y firma guardados."""
+
+    conexion = conectar()
+
+    try:
+        fila = conexion.execute(
+            """
+            SELECT asunto, mensaje, despedida, firma
+            FROM plantillas_correo
+            WHERE tipo = ?
+            """,
+            (tipo,),
+        ).fetchone()
+
+    finally:
+        conexion.close()
+
+    if fila is None:
+        raise ValueError(
+            "No existe la plantilla de correo. Cierra y abre la "
+            "aplicación para que se cree."
+        )
+
+    return {
+        "asunto": fila[0],
+        "mensaje": fila[1],
+        "despedida": fila[2],
+        "firma": fila[3],
+    }
+
+
+# Texto con el que se crea el mensaje (sirve para "restaurar").
+PLANTILLA_ORIGINAL = {
+    "asunto": "Reserva confirmada {codigo_reserva}",
+    "mensaje": (
+        "Hola {nombre_cliente},\n\n"
+        "Recibimos el pago total de tu reserva y quedó confirmada.\n\n"
+        "Código de reserva: {codigo_reserva}\n"
+        "Espacio: {espacio}\n"
+        "Fecha del evento: {fecha_evento}\n"
+        "Monto total: {monto_total}\n"
+        "Total pagado: {total_pagado}\n"
+        "Saldo pendiente: {saldo}"
+    ),
+    "despedida": "¡Gracias por confiar en nosotros!",
+    "firma": "Equipo de reservas",
+}
+
+
+def guardar_plantilla(
+    asunto, mensaje, despedida, firma, tipo=TIPO_CONFIRMACION
+):
+    """
+    Valida y guarda el mensaje. No guarda si hay variables mal
+    escritas, para que nunca se envíe un correo con {llaves} rotas.
+    """
+
+    asunto = " ".join((asunto or "").split())
+    mensaje = (mensaje or "").replace("\r\n", "\n").strip()
+    despedida = (despedida or "").replace("\r\n", "\n").strip()
+    firma = (firma or "").replace("\r\n", "\n").strip()
+
+    if not asunto:
+        raise ValueError("El asunto no puede estar vacío.")
+
+    if not mensaje:
+        raise ValueError("El mensaje principal no puede estar vacío.")
+
+    problemas = encontrar_problemas_variables(
+        asunto, mensaje, despedida, firma
+    )
+
+    if problemas:
+        raise ValueError(" ".join(problemas))
+
+    conexion = conectar()
+
+    try:
+        resultado = conexion.execute(
+            """
+            UPDATE plantillas_correo
+            SET asunto = ?, mensaje = ?, despedida = ?, firma = ?,
+                actualizado_en = CURRENT_TIMESTAMP
+            WHERE tipo = ?
+            """,
+            (asunto, mensaje, despedida, firma, tipo),
+        )
+
+        if resultado.rowcount == 0:
+            raise ValueError(
+                "No existe la plantilla de correo. Cierra y abre la "
+                "aplicación para que se cree."
+            )
+
+        conexion.commit()
+
+    except Exception:
+        conexion.rollback()
+        raise
+
+    finally:
+        conexion.close()
+
+
+# --------------------------------------------------
+# VARIABLES
+# --------------------------------------------------
+
+
+def encontrar_problemas_variables(*textos):
+    """
+    Revisa los textos y devuelve una lista de advertencias
+    (vacía si todo está bien):
+      - variables que no existen o están mal escritas, ej. {nombre_clinte}
+      - llaves que se abren o cierran sin pareja
+    """
+
+    problemas = []
+
+    for texto in textos:
+        texto = texto or ""
+
+        for coincidencia in PATRON_VARIABLE.finditer(texto):
+            nombre = coincidencia.group(1)
+
+            if nombre not in VARIABLES_VALIDAS:
+                aviso = (
+                    f"La variable {{{nombre}}} no existe o está mal "
+                    f"escrita."
+                )
+                if aviso not in problemas:
+                    problemas.append(aviso)
+
+        sobrante = PATRON_VARIABLE.sub("", texto)
+
+        if "{" in sobrante or "}" in sobrante:
+            aviso = "Hay una llave { o } sin su pareja."
+            if aviso not in problemas:
+                problemas.append(aviso)
+
+    return problemas
+
+
+def reemplazar_variables(texto, variables):
+    """
+    Reemplaza {variable} por su valor.
+
+    Solo reemplaza las variables conocidas. No usa str.format a
+    propósito: así un texto raro con llaves no puede acceder a
+    nada interno del programa.
+    """
+
+    def cambiar(coincidencia):
+        nombre = coincidencia.group(1)
+
+        if nombre in VARIABLES_VALIDAS and nombre in variables:
+            return str(variables[nombre])
+
+        return coincidencia.group(0)
+
+    return PATRON_VARIABLE.sub(cambiar, texto or "")
+
+
+# --------------------------------------------------
+# ARMADO DEL MENSAJE
+# --------------------------------------------------
+
+
+def componer_correo(plantilla, variables):
+    """
+    Arma el asunto y el cuerpo reemplazando las variables.
+
+    Devuelve (asunto, cuerpo, advertencias). Sirve para la vista
+    previa: no lanza error aunque haya variables mal escritas.
+    """
+
+    advertencias = encontrar_problemas_variables(
+        plantilla["asunto"],
+        plantilla["mensaje"],
+        plantilla["despedida"],
+        plantilla["firma"],
+    )
+
+    # El asunto va en una sola línea.
+    asunto = " ".join(
+        reemplazar_variables(plantilla["asunto"], variables).split()
+    )
+
+    partes = [
+        reemplazar_variables(plantilla[campo], variables).strip()
+        for campo in ("mensaje", "despedida", "firma")
+    ]
+
+    # Se conservan los saltos de línea de cada parte.
+    cuerpo = "\n\n".join(parte for parte in partes if parte)
+    cuerpo = cuerpo.replace("\r\n", "\n")
+
+    return asunto, cuerpo, advertencias
+
+
+def armar_correo(plantilla, variables):
+    """
+    Igual que componer_correo, pero con una regla estricta:
+    si hay variables mal escritas, NO continúa.
+    """
+
+    asunto, cuerpo, advertencias = componer_correo(plantilla, variables)
+
+    if advertencias:
+        raise ErrorEnvioCorreo(
+            "No se puede enviar. " + " ".join(advertencias)
+        )
+
+    if not asunto:
+        raise ErrorEnvioCorreo("El asunto del correo está vacío.")
+
+    if not cuerpo:
+        raise ErrorEnvioCorreo("El mensaje del correo está vacío.")
+
+    return asunto, cuerpo
+
+
+# --------------------------------------------------
+# ENVÍO POR SMTP
+# --------------------------------------------------
+
+
+def enviar_correo(configuracion, contrasena, destinatario, asunto, cuerpo):
+    """
+    Envía un correo por SMTP con conexión cifrada (STARTTLS o SSL).
+
+    Termina sin error SOLO cuando el servidor de correo aceptó el
+    mensaje. Eso NO garantiza que llegue a la bandeja de entrada
+    del cliente: puede ir a spam o rebotar después.
+
+    Los errores se explican en español y nunca incluyen la contraseña.
+    """
+
+    destinatario = (destinatario or "").strip()
+    remitente = (configuracion.get("correo_remitente") or "").strip()
+    seguridad = configuracion.get("seguridad")
+
+    if not correo_valido(destinatario):
+        raise ErrorEnvioCorreo(
+            "El correo del destinatario no tiene un formato válido."
+        )
+
+    if not correo_valido(remitente):
+        raise ErrorEnvioCorreo(
+            "Falta configurar un correo remitente válido."
+        )
+
+    if not contrasena:
+        raise ErrorEnvioCorreo(
+            "Falta la contraseña del correo remitente."
+        )
+
+    if seguridad not in ("STARTTLS", "SSL"):
+        raise ErrorEnvioCorreo(
+            "La seguridad de la conexión debe ser STARTTLS o SSL."
+        )
+
+    mensaje = EmailMessage()
+    mensaje["From"] = formataddr(
+        (configuracion.get("nombre_remitente") or "", remitente)
+    )
+    mensaje["To"] = destinatario
+    mensaje["Subject"] = " ".join((asunto or "").split())
+    # quoted-printable: el correo viaja en ASCII puro y las tildes
+    # llegan bien aunque el servidor no acepte 8 bits.
+    mensaje.set_content(cuerpo, cte="quoted-printable")
+
+    servidor_smtp = configuracion["servidor_smtp"]
+    puerto = configuracion["puerto"]
+    contexto = ssl.create_default_context()
+    paso = "conectar con el servidor"
+
+    try:
+        if seguridad == "SSL":
+            conexion = smtplib.SMTP_SSL(
+                servidor_smtp, puerto,
+                timeout=TIEMPO_ESPERA, context=contexto,
+            )
+        else:
+            conexion = smtplib.SMTP(
+                servidor_smtp, puerto, timeout=TIEMPO_ESPERA,
+            )
+
+        with conexion:
+            paso = "presentarse al servidor"
+            conexion.ehlo()
+
+            if seguridad == "STARTTLS":
+                paso = "activar el cifrado"
+                conexion.starttls(context=contexto)
+                conexion.ehlo()
+
+            paso = "iniciar sesión"
+            conexion.login(remitente, contrasena)
+
+            paso = "enviar el mensaje"
+            rechazados = conexion.send_message(mensaje)
+
+        if rechazados:
+            raise ErrorEnvioCorreo(
+                "El servidor de correo rechazó al destinatario."
+            )
+
+    except ErrorEnvioCorreo:
+        raise
+
+    except smtplib.SMTPAuthenticationError:
+        raise ErrorEnvioCorreo(
+            "El servidor rechazó el correo o la contraseña. Si usas "
+            "Gmail, debe ser una contraseña de aplicación, no la "
+            "clave normal de tu cuenta."
+        ) from None
+
+    except smtplib.SMTPRecipientsRefused:
+        raise ErrorEnvioCorreo(
+            "El servidor de correo rechazó la dirección del "
+            "destinatario."
+        ) from None
+
+    except smtplib.SMTPSenderRefused:
+        raise ErrorEnvioCorreo(
+            "El servidor de correo rechazó al remitente."
+        ) from None
+
+    except smtplib.SMTPServerDisconnected:
+        if paso == "iniciar sesión":
+            # smtplib reintenta con otro método tras un rechazo y Gmail
+            # corta la conexión: en la práctica es contraseña rechazada.
+            raise ErrorEnvioCorreo(
+                "El servidor cerró la conexión al iniciar sesión. Con "
+                "Gmail esto suele pasar cuando rechaza la contraseña: "
+                "debe ser una contraseña de aplicación de 16 letras, "
+                "no la clave normal de tu cuenta. Vuelve a guardarla "
+                "con python probar_envio.py"
+            ) from None
+
+        raise ErrorEnvioCorreo(
+            f"El servidor cerró la conexión al intentar {paso}. "
+            "Revisa el servidor, el puerto y el tipo de seguridad. "
+            "También puede ser un antivirus o firewall que bloquea "
+            "el correo: ejecuta python diagnosticar_correo.py."
+        ) from None
+
+    except smtplib.SMTPException as error:
+        raise ErrorEnvioCorreo(
+            f"El servidor de correo no pudo enviar el mensaje "
+            f"({type(error).__name__})."
+        ) from None
+
+    except ssl.SSLError:
+        raise ErrorEnvioCorreo(
+            "No se pudo establecer la conexión segura. Revisa el "
+            "puerto y el tipo de seguridad (STARTTLS o SSL)."
+        ) from None
+
+    except socket.gaierror:
+        raise ErrorEnvioCorreo(
+            "No se encontró el servidor de correo. Revisa tu "
+            "conexión a Internet y el nombre del servidor."
+        ) from None
+
+    except (socket.timeout, TimeoutError):
+        raise ErrorEnvioCorreo(
+            "El servidor de correo tardó demasiado en responder."
+        ) from None
+
+    except OSError:
+        raise ErrorEnvioCorreo(
+            "No se pudo conectar con el servidor de correo. Revisa "
+            "tu conexión a Internet."
+        ) from None
+
+
+def enviar_correo_prueba(destinatario):
+    """
+    Envía la plantilla actual con datos de ejemplo, usando el
+    remitente configurado. Sirve para comprobar el remitente y el
+    texto antes de usarlo con clientes reales.
+    """
+
+    configuracion = obtener_configuracion_correo()
+
+    try:
+        contrasena = obtener_contrasena(
+            configuracion["correo_remitente"]
+        )
+    except (ErrorAlmacenContrasena, ValueError) as error:
+        raise ErrorEnvioCorreo(str(error)) from None
+
+    if not contrasena:
+        raise ErrorEnvioCorreo(
+            "Todavía no hay una contraseña guardada para este "
+            "correo remitente."
+        )
+
+    plantilla = obtener_plantilla()
+    asunto, cuerpo = armar_correo(plantilla, VARIABLES_EJEMPLO)
+
+    enviar_correo(
+        configuracion,
+        contrasena,
+        destinatario,
+        "[PRUEBA] " + asunto,
+        "*** Este es un correo de prueba con datos de ejemplo ***"
+        "\n\n" + cuerpo,
+    )
+
+
+# --------------------------------------------------
+# ENVÍO AUTOMÁTICO AL CONFIRMAR LA RESERVA
+# --------------------------------------------------
+
+
+def _tomar_turno_envio_automatico(
+    reserva_id, codigo, cliente_nombre, destinatario
+):
+    """
+    Reserva el ÚNICO envío automático permitido para esta reserva.
+
+    Devuelve el id del registro en envios_correo si se puede enviar,
+    o None si ya existe un envío (enviado o en curso): así nunca se
+    manda el mismo correo dos veces, ni siquiera con dos envíos a la
+    vez. Si el intento anterior quedó 'fallido', se puede reintentar.
+    """
+
+    conexion = conectar()
+
+    try:
+        try:
+            cursor = conexion.execute(
+                """
+                INSERT INTO envios_correo (
+                    reserva_id, codigo_reserva, cliente_nombre,
+                    destinatario, tipo, automatico, estado
+                )
+                VALUES (?, ?, ?, ?, ?, 1, 'pendiente')
+                """,
+                (
+                    reserva_id, codigo, cliente_nombre,
+                    destinatario, TIPO_CONFIRMACION,
+                ),
+            )
+            envio_id = cursor.lastrowid
+
+        except sqlite3.IntegrityError:
+            # Ya hay un envío automático de esta reserva: solo se
+            # vuelve a intentar si el anterior falló.
+            fila = conexion.execute(
+                """
+                SELECT id
+                FROM envios_correo
+                WHERE codigo_reserva = ?
+                  AND tipo = ?
+                  AND automatico = 1
+                  AND estado = 'fallido'
+                """,
+                (codigo, TIPO_CONFIRMACION),
+            ).fetchone()
+
+            if fila is None:
+                conexion.rollback()
+                return None
+
+            cursor = conexion.execute(
+                """
+                UPDATE envios_correo
+                SET estado = 'pendiente',
+                    error = NULL,
+                    cliente_nombre = ?,
+                    destinatario = ?,
+                    actualizado_en = CURRENT_TIMESTAMP
+                WHERE id = ?
+                  AND estado = 'fallido'
+                """,
+                (cliente_nombre, destinatario, fila[0]),
+            )
+
+            if cursor.rowcount == 0:
+                conexion.rollback()
+                return None
+
+            envio_id = fila[0]
+
+        conexion.commit()
+        return envio_id
+
+    except Exception:
+        conexion.rollback()
+        raise
+
+    finally:
+        conexion.close()
+
+
+def _cerrar_envio_automatico(envio_id, estado, error=None):
+    """Anota en envios_correo cómo terminó el intento."""
+
+    conexion = conectar()
+
+    try:
+        conexion.execute(
+            """
+            UPDATE envios_correo
+            SET estado = ?,
+                error = ?,
+                actualizado_en = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (estado, error[:500] if error else None, envio_id),
+        )
+        conexion.commit()
+
+    except Exception:
+        conexion.rollback()
+        raise
+
+    finally:
+        conexion.close()
+
+
+def enviar_correo_confirmacion_automatico(reserva_id):
+    """
+    Envía al cliente el correo de "reserva confirmada" usando el
+    remitente y el mensaje configurados en la pantalla Correo.
+
+    Devuelve (estado, texto):
+      - 'enviado': el servidor de correo aceptó el mensaje.
+      - 'fallido': no se pudo enviar; el motivo queda anotado en
+        envios_correo.
+      - 'omitido': no correspondía enviar (la reserva no está
+        pagada y confirmada, o ya se había enviado).
+
+    Los errores esperados NO se lanzan: el pago y la confirmación ya
+    están guardados y un problema de correo no debe deshacerlos.
+    Esta función puede tardar (conecta con Internet): hay que llamarla
+    desde un hilo aparte, nunca desde la ventana directamente.
+    """
+
+    try:
+        datos = obtener_datos_reserva(reserva_id)
+    except ValueError as error:
+        return "omitido", str(error)
+
+    if datos["estado"] != "confirmada" or datos["saldo"] > 0:
+        return (
+            "omitido",
+            "La reserva no está confirmada y pagada por completo, "
+            "por eso no se envió el correo.",
+        )
+
+    codigo = datos["codigo_reserva"] or f"ID-{reserva_id}"
+    destinatario = datos["correo_cliente"]
+
+    envio_id = _tomar_turno_envio_automatico(
+        reserva_id, codigo, datos["cliente_nombre"], destinatario
+    )
+
+    if envio_id is None:
+        return (
+            "omitido",
+            "El correo de confirmación de esta reserva ya se envió "
+            "o se está enviando.",
+        )
+
+    try:
+        if not correo_valido(destinatario):
+            raise ErrorEnvioCorreo(
+                "El cliente no tiene un correo válido registrado. "
+                "Corrígelo en la sección Clientes."
+            )
+
+        # Si el dominio no existe, no se envía: el mensaje nunca
+        # llegaría. Si no se pudo comprobar (sin internet), se envía.
+        veredicto, motivo = revisar_correo(destinatario)
+
+        if veredicto == "invalido":
+            raise ErrorEnvioCorreo(
+                f"{motivo} Corrígelo con «Editar cliente» en la sección "
+                "Clientes y reintenta desde Correo > Historial."
+            )
+
+        configuracion = obtener_configuracion_correo()
+
+        contrasena = obtener_contrasena(
+            configuracion["correo_remitente"]
+        )
+
+        if not contrasena:
+            raise ErrorEnvioCorreo(
+                "Todavía no hay una contraseña guardada para el "
+                "correo remitente. Configúrala en la sección Correo."
+            )
+
+        plantilla = obtener_plantilla()
+        asunto, cuerpo = armar_correo(plantilla, datos["variables"])
+
+        enviar_correo(
+            configuracion, contrasena, destinatario, asunto, cuerpo
+        )
+
+    except (ErrorEnvioCorreo, ErrorAlmacenContrasena, ValueError) \
+            as error:
+        texto = str(error)
+        _cerrar_envio_automatico(envio_id, "fallido", texto)
+        return "fallido", texto
+
+    except Exception as error:
+        texto = f"Ocurrió un error inesperado ({type(error).__name__})."
+        _cerrar_envio_automatico(envio_id, "fallido", texto)
+        return "fallido", texto
+
+    _cerrar_envio_automatico(envio_id, "enviado")
+
+    return (
+        "enviado",
+        f"Se envió el correo de confirmación a {destinatario}.",
+    )
+
+
+# --------------------------------------------------
+# HISTORIAL DE ENVÍOS
+# --------------------------------------------------
+
+ETIQUETAS_ESTADO_ENVIO = {
+    "pendiente": "Enviando...",
+    "enviado": "Enviado",
+    "fallido": "Fallido",
+}
+
+MENSAJE_ENVIO_INTERRUMPIDO = (
+    "La aplicación se cerró o se interrumpió mientras se enviaba este "
+    "correo. No se sabe si llegó a enviarse: revisa la carpeta "
+    "Enviados del correo remitente antes de reintentar."
+)
+
+
+def formatear_fecha_hora_local(texto_utc):
+    """
+    La base guarda las horas en UTC ('2026-10-22 23:15:00').
+    Aquí se pasan a la hora de este computador: '22/10/2026 20:15'.
+    """
+
+    try:
+        momento = datetime.strptime(
+            texto_utc, "%Y-%m-%d %H:%M:%S"
+        ).replace(tzinfo=timezone.utc)
+
+        return momento.astimezone().strftime("%d/%m/%Y %H:%M")
+
+    except (TypeError, ValueError):
+        return texto_utc or ""
+
+
+def listar_envios_correo(limite=300):
+    """
+    Devuelve los últimos envíos de correo (el más reciente primero),
+    como una lista de diccionarios listos para mostrar en una tabla.
+    """
+
+    conexion = conectar()
+
+    try:
+        filas = conexion.execute(
+            """
+            SELECT id, reserva_id, codigo_reserva, cliente_nombre,
+                   destinatario, estado, error, actualizado_en
+            FROM envios_correo
+            ORDER BY actualizado_en DESC, id DESC
+            LIMIT ?
+            """,
+            (int(limite),),
+        ).fetchall()
+
+    finally:
+        conexion.close()
+
+    return [
+        {
+            "id": fila[0],
+            "reserva_id": fila[1],
+            "codigo_reserva": fila[2] or "",
+            "cliente_nombre": fila[3] or "",
+            "destinatario": fila[4] or "",
+            "estado": fila[5],
+            "estado_texto": ETIQUETAS_ESTADO_ENVIO.get(fila[5], fila[5]),
+            "error": fila[6] or "",
+            "fecha": formatear_fecha_hora_local(fila[7]),
+        }
+        for fila in filas
+    ]
+
+
+def recuperar_envios_correo_interrumpidos(minutos=5):
+    """
+    Un envío queda 'pendiente' solo mientras se está enviando (unos
+    segundos). Si lleva más de unos minutos así, la aplicación se
+    cerró a mitad del envío: se pasa a 'fallido' para que no quede
+    bloqueado y se pueda reintentar a conciencia.
+
+    Devuelve cuántos envíos se marcaron. Nunca lanza errores: es una
+    tarea de limpieza y no debe impedir que la aplicación abra.
+    """
+
+    conexion = None
+
+    try:
+        conexion = conectar()
+
+        cursor = conexion.execute(
+            """
+            UPDATE envios_correo
+            SET estado = 'fallido',
+                error = ?,
+                actualizado_en = CURRENT_TIMESTAMP
+            WHERE estado = 'pendiente'
+              AND actualizado_en <= datetime('now', ?)
+            """,
+            (MENSAJE_ENVIO_INTERRUMPIDO, f"-{int(minutos)} minutes"),
+        )
+        conexion.commit()
+
+        return cursor.rowcount
+
+    except sqlite3.Error:
+        return 0
+
+    finally:
+        if conexion is not None:
+            conexion.close()

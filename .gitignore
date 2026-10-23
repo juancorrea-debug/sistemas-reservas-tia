@@ -218,3 +218,45 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# Sistema de reservas de la tia: datos locales
+database/*.db
+database/*.db-*
+*.sqlite
+*.sqlite3
+
+# Respaldos del proyecto
+respaldos/
+database/respaldos/
+respaldo_*/
+main_respaldo_antes_etapa4.py
+
+# Archivos auxiliares locales de etapas y pruebas
+aplicar_etapa4.py
+probar_etapa4.py
+.gitignore.localbackup
+
+# Configuracion local y secretos
+.env.*
+!.env.example
+
+# Configuracion de editores y sistema operativo
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# --- Reglas agregadas para el sistema de reservas ---
+# Bases de datos (reales o de prueba): nunca se suben a GitHub
+*.db
+*.db-*
+database/prueba/
+
+# Archivos de trabajo locales (parches, respaldos de codigo, pruebas)
+aplicar_*.py
+parche_*.py
+probar_*.py
+main_respaldo_*.py
+respaldos_codigo/
+limpiar_proyecto.py
+actualizar_gitignore.py
+iniciar_con_base_de_prueba.py

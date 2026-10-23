@@ -1,0 +1,158 @@
+```css
+/* -----------------------------------------
+   VENTANA PRINCIPAL
+   ----------------------------------------- */
+
+QMainWindow {
+    background-color: #252a32;
+}
+
+
+/* -----------------------------------------
+   TITULOS Y TEXTOS
+   ----------------------------------------- */
+
+QLabel {
+    color: #f5f7fa;
+}
+
+QLabel#titulo_menu {
+    color: #ffffff;
+    font-size: 23px;
+    font-weight: bold;
+    padding: 15px;
+}
+
+QLabel#titulo_pagina {
+    color: #ffffff;
+    font-size: 26px;
+    font-weight: bold;
+}
+
+QLabel#descripcion_pagina {
+    color: #e1e6ed;
+    font-size: 16px;
+}
+
+
+/* -----------------------------------------
+   BOTONES
+   ----------------------------------------- */
+
+QPushButton {
+    background-color: #343b46;
+    color: #ffffff;
+    border: 1px solid #454e5b;
+    border-radius: 6px;
+    padding: 10px;
+    text-align: left;
+    font-size: 14px;
+    font-weight: 500;
+}
+
+QPushButton:hover {
+    background-color: #465365;
+    border: 1px solid #718198;
+}
+
+QPushButton:pressed {
+    background-color: #202630;
+}
+
+
+/* -----------------------------------------
+   CAMPOS DE TEXTO
+   ----------------------------------------- */
+
+QLineEdit {
+    background-color: #343b46;
+    color: #ffffff;
+    border: 1px solid #505b69;
+    border-radius: 5px;
+    padding: 9px;
+    selection-background-color: #58799d;
+    selection-color: #ffffff;
+}
+
+QLineEdit:focus {
+    border: 1px solid #91b9e5;
+}
+
+QLineEdit::placeholder {
+    color: #b8c1ce;
+}
+
+
+/* -----------------------------------------
+   TABLAS
+   ----------------------------------------- */
+
+QTableWidget {
+    background-color: #2c323c;
+    alternate-background-color: #323945;
+    color: #f5f7fa;
+    gridline-color: #454e5b;
+    border: 1px solid #454e5b;
+    border-radius: 5px;
+    selection-background-color: #465d78;
+    selection-color: #ffffff;
+}
+
+QTableWidget QTableCornerButton::section {
+    background-color: #343b46;
+    border: none;
+}
+
+QHeaderView::section {
+    background-color: #202630;
+    color: #ffffff;
+    padding: 9px;
+    border: none;
+    border-bottom: 1px solid #505b69;
+    font-weight: bold;
+}
+
+
+/* -----------------------------------------
+   BARRAS DE DESPLAZAMIENTO
+   ----------------------------------------- */
+
+QScrollBar:vertical {
+    background-color: #252a32;
+    width: 12px;
+    margin: 0;
+}
+
+QScrollBar::handle:vertical {
+    background-color: #566170;
+    min-height: 25px;
+    border-radius: 5px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background-color: #75849a;
+}
+
+QScrollBar::add-line:vertical,
+QScrollBar::sub-line:vertical {
+    height: 0;
+}
+
+
+/* -----------------------------------------
+   VENTANAS DE MENSAJES
+   ----------------------------------------- */
+
+QMessageBox {
+    background-color: #252a32;
+    color: #ffffff;
+}
+
+QMessageBox QLabel {
+    color: #ffffff;
+}
+
+QMessageBox QPushButton {
+    background-color: #465365;
+    color: #ffffff;
+    border: 1px solid #5b
