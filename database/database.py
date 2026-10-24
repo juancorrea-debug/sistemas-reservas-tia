@@ -10,8 +10,26 @@ from datetime import date
 # CONFIGURACIÓN DE LA BASE DE DATOS
 # --------------------------------------------------
 
+import os
+import sys
+
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-DATABASE_DIR = PROJECT_DIR / "database"
+
+
+def _carpeta_datos():
+    """Carpeta donde vive la base de datos.
+
+    - Programando (python main.py): la carpeta database del proyecto.
+    - Programa empaquetado (.exe): una carpeta propia del usuario de
+      Windows, para que los datos no se pierdan al actualizar el programa.
+    """
+    if getattr(sys, "frozen", False):
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        return Path(base) / "SistemaReservas"
+    return PROJECT_DIR / "database"
+
+
+DATABASE_DIR = _carpeta_datos()
 DATABASE_FILE = DATABASE_DIR / "reservas.db"
 
 
