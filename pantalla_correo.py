@@ -42,8 +42,13 @@ from PySide6.QtWidgets import (
 from database.correos import (
     ErrorEnvioCorreo,
     PLANTILLA_ORIGINAL,
+    TIPO_ABONO,
+    TIPO_ANTICIPADA,
+    TIPO_CONFIRMACION,
     VARIABLES_EJEMPLO,
     VARIABLES_VALIDAS,
+    plantilla_original,
+    variables_ejemplo,
     componer_correo,
     enviar_correo_confirmacion_automatico,
     enviar_correo_prueba,
@@ -78,6 +83,9 @@ class PaginaCorreo(QWidget):
 
         self._enviando = False
         self._reintentando = False
+
+        # Mensaje que se está editando en la pestaña "Mensaje".
+        self._tipo_actual = TIPO_CONFIRMACION
 
         # El envío corre en un hilo aparte para no congelar la ventana.
         # Esta señal lleva el resultado de vuelta a la pantalla.
@@ -369,15 +377,17 @@ class PaginaCorreo(QWidget):
         self.boton_prueba.setText("Enviando...")
 
         hilo = threading.Thread(
-            target=self._tarea_prueba, args=(destino,), daemon=True
+            target=self._tarea_prueba,
+            args=(destino, self._tipo_actual),
+            daemon=True,
         )
         hilo.start()
 
-    def _tarea_prueba(self, destino):
+    def _tarea_prueba(self, destino, tipo=TIPO_CONFIRMACION):
         """Corre en un hilo aparte (no toca la interfaz directamente)."""
 
         try:
-            enviar_correo_prueba(destino)
+            enviar_correo_prueba(destino, tipo)
             ok = True
             texto = (
                 f"El servidor de correo aceptó el mensaje de prueba "
@@ -423,14 +433,30 @@ class PaginaCorreo(QWidget):
         pagina = QWidget()
         layout = QVBoxLayout(pagina)
 
-        explicacion = QLabel(
-            "Este es el correo que recibe el cliente cuando su reserva "
-            "queda pagada completamente. Las variables entre llaves, "
-            "como {nombre_cliente}, se reemplazan por los datos reales "
-            "de la reserva."
+        fila_tipo = QHBoxLayout()
+        fila_tipo.addWidget(QLabel("Mensaje a editar:"))
+
+        self.combo_tipo_mensaje = QComboBox()
+        self.combo_tipo_mensaje.addItem(
+            "Pago total completado", TIPO_CONFIRMACION
         )
-        explicacion.setWordWrap(True)
-        layout.addWidget(explicacion)
+        self.combo_tipo_mensaje.addItem(
+            "Confirmación anticipada", TIPO_ANTICIPADA
+        )
+        self.combo_tipo_mensaje.addItem(
+            "Abono del 50 % (sin código)", TIPO_ABONO
+        )
+        self.combo_tipo_mensaje.currentIndexChanged.connect(
+            self._al_cambiar_tipo_mensaje
+        )
+        fila_tipo.addWidget(self.combo_tipo_mensaje)
+        fila_tipo.addStretch()
+        layout.addLayout(fila_tipo)
+
+        self.explicacion_mensaje = QLabel("")
+        self.explicacion_mensaje.setWordWrap(True)
+        layout.addWidget(self.explicacion_mensaje)
+        self._actualizar_explicacion_mensaje()
 
         formulario = QFormLayout()
 
@@ -520,6 +546,107 @@ class PaginaCorreo(QWidget):
         self.campo_firma.setPlainText(plantilla["firma"])
         self._actualizar_vista_previa()
 
+    def _actualizar_explicacion_mensaje(self):
+        if self._tipo_actual == TIPO_ABONO:
+            texto = (
+                "Este es el correo que recibe el cliente cuando "
+                "abona el 50 % o más de su reserva, sin haber "
+                "pagado todavía el total. Se envía una sola vez "
+                "y NO lleva el código de reserva: el código se "
+                "envía cuando completa el pago. Las variables "
+                "entre llaves, como {nombre_cliente}, se "
+                "reemplazan por los datos reales de la reserva."
+            )
+        elif self._tipo_actual == TIPO_ANTICIPADA:
+            texto = (
+                "Este es el correo que recibe el cliente cuando su "
+                "reserva se confirma con confirmación anticipada "
+                "(confirmada aunque todavía deba un saldo). Las "
+                "variables entre llaves, como {nombre_cliente}, se "
+                "reemplazan por los datos reales de la reserva."
+            )
+        else:
+            texto = (
+                "Este es el correo que recibe el cliente cuando su "
+                "reserva queda pagada completamente. Las variables "
+                "entre llaves, como {nombre_cliente}, se reemplazan "
+                "por los datos reales de la reserva."
+            )
+
+        self.explicacion_mensaje.setText(texto)
+
+    @staticmethod
+    def _normalizar_mensaje(plantilla):
+        """Deja el mensaje como lo guardaría guardar_plantilla."""
+        return {
+            "asunto": " ".join((plantilla["asunto"] or "").split()),
+            "mensaje": (plantilla["mensaje"] or "")
+            .replace("\r\n", "\n").strip(),
+            "despedida": (plantilla["despedida"] or "")
+            .replace("\r\n", "\n").strip(),
+            "firma": (plantilla["firma"] or "")
+            .replace("\r\n", "\n").strip(),
+        }
+
+    def _editor_tiene_cambios(self):
+        """True si lo escrito en el editor no coincide con lo guardado."""
+
+        try:
+            guardada = obtener_plantilla(self._tipo_actual)
+        except Exception:
+            return False
+
+        return (
+            self._normalizar_mensaje(self._leer_editor())
+            != self._normalizar_mensaje(guardada)
+        )
+
+    def _volver_al_mensaje_actual(self):
+        """Deja el selector en el mensaje que sigue en el editor."""
+
+        self.combo_tipo_mensaje.blockSignals(True)
+        self.combo_tipo_mensaje.setCurrentIndex(
+            self.combo_tipo_mensaje.findData(self._tipo_actual)
+        )
+        self.combo_tipo_mensaje.blockSignals(False)
+
+    def _al_cambiar_tipo_mensaje(self, indice):
+        nuevo = self.combo_tipo_mensaje.itemData(indice)
+
+        if nuevo == self._tipo_actual:
+            return
+
+        if self._editor_tiene_cambios():
+            respuesta = QMessageBox.question(
+                self,
+                "Cambios sin guardar",
+                "Hay cambios sin guardar en este mensaje. Si cambias "
+                "de mensaje se perderán.\n\n"
+                "¿Descartarlos y cambiar?",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+
+            if respuesta != QMessageBox.StandardButton.Yes:
+                self._volver_al_mensaje_actual()
+                return
+
+        try:
+            plantilla = obtener_plantilla(nuevo)
+        except Exception as error:
+            QMessageBox.warning(
+                self,
+                "Correo",
+                f"No se pudo leer el mensaje: {error}",
+            )
+            self._volver_al_mensaje_actual()
+            return
+
+        self._tipo_actual = nuevo
+        self._actualizar_explicacion_mensaje()
+        self._poner_en_editor(plantilla)
+
     def _insertar_variable(self):
         self.campo_mensaje.insertPlainText(
             self.combo_variables.currentText()
@@ -529,7 +656,7 @@ class PaginaCorreo(QWidget):
     def _actualizar_vista_previa(self, *_):
         # *_ : algunos campos avisan con el texto nuevo; no se usa.
         asunto, cuerpo, advertencias = componer_correo(
-            self._leer_editor(), VARIABLES_EJEMPLO
+            self._leer_editor(), variables_ejemplo(self._tipo_actual)
         )
 
         self.vista_previa.setPlainText(f"Asunto: {asunto}\n\n{cuerpo}")
@@ -550,6 +677,7 @@ class PaginaCorreo(QWidget):
                 datos["mensaje"],
                 datos["despedida"],
                 datos["firma"],
+                self._tipo_actual,
             )
         except ValueError as error:
             QMessageBox.warning(
@@ -576,7 +704,7 @@ class PaginaCorreo(QWidget):
         )
 
         if respuesta == QMessageBox.StandardButton.Yes:
-            self._poner_en_editor(PLANTILLA_ORIGINAL)
+            self._poner_en_editor(plantilla_original(self._tipo_actual))
 
     # --------------------------------------------------
     # CARGA INICIAL
@@ -585,7 +713,7 @@ class PaginaCorreo(QWidget):
     def cargar_datos(self):
         try:
             configuracion = obtener_configuracion_correo()
-            plantilla = obtener_plantilla()
+            plantilla = obtener_plantilla(self._tipo_actual)
         except Exception as error:
             QMessageBox.warning(
                 self,
@@ -621,7 +749,7 @@ class PaginaCorreo(QWidget):
         layout.addWidget(ayuda)
 
         encabezados = [
-            "Fecha", "Reserva", "Cliente",
+            "Fecha", "Reserva", "Tipo de correo", "Cliente",
             "Correo del cliente", "Estado", "Detalle",
         ]
 
@@ -701,6 +829,7 @@ class PaginaCorreo(QWidget):
             valores = [
                 envio["fecha"],
                 envio["codigo_reserva"],
+                envio["tipo_texto"],
                 envio["cliente_nombre"],
                 envio["destinatario"],
                 envio["estado_texto"],

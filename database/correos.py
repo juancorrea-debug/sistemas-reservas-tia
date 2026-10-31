@@ -16,6 +16,12 @@ from email.message import EmailMessage
 from email.utils import formataddr
 
 from database.correos_dominio import revisar_correo
+from database.correos_db import (
+    PLANTILLA_ABONO_INICIAL,
+    PLANTILLA_ANTICIPADA_INICIAL,
+    TIPO_ABONO,
+    TIPO_ANTICIPADA,
+)
 from database.database import conectar
 from database.correos_config import (
     ErrorAlmacenContrasena,
@@ -51,6 +57,41 @@ VARIABLES_EJEMPLO = {
     "total_pagado": "$150.000",
     "saldo": "$0",
 }
+
+# Ejemplo para el mensaje de confirmación anticipada: todavía hay saldo.
+VARIABLES_EJEMPLO_ANTICIPADA = {
+    "nombre_cliente": "María Pérez",
+    "codigo_reserva": "RES-20261231-ABC123",
+    "fecha_evento": "31/12/2026",
+    "espacio": "Salón Principal",
+    "monto_total": "$150.000",
+    "total_pagado": "$50.000",
+    "saldo": "$100.000",
+}
+
+
+# Ejemplo para el mensaje de abono: ya pagó la mitad, queda el resto.
+VARIABLES_EJEMPLO_ABONO = {
+    "nombre_cliente": "María Pérez",
+    "codigo_reserva": "RES-20261231-ABC123",
+    "fecha_evento": "31/12/2026",
+    "espacio": "Salón Principal",
+    "monto_total": "$150.000",
+    "total_pagado": "$75.000",
+    "saldo": "$75.000",
+}
+
+
+def variables_ejemplo(tipo=TIPO_CONFIRMACION):
+    """Datos inventados para la vista previa del mensaje de ese tipo."""
+
+    if tipo == TIPO_ABONO:
+        return dict(VARIABLES_EJEMPLO_ABONO)
+
+    if tipo == TIPO_ANTICIPADA:
+        return dict(VARIABLES_EJEMPLO_ANTICIPADA)
+
+    return dict(VARIABLES_EJEMPLO)
 
 # Busca textos con forma {algo}, sin llaves dentro.
 PATRON_VARIABLE = re.compile(r"\{([^{}]*)\}")
@@ -106,7 +147,8 @@ def obtener_datos_reserva(reserva_id):
                    e.nombre,
                    (SELECT COALESCE(SUM(p.monto), 0)
                     FROM pagos p
-                    WHERE p.reserva_id = r.id)
+                    WHERE p.reserva_id = r.id),
+                   r.confirmacion_anticipada
             FROM reservas r
             JOIN clientes c ON c.id = r.cliente_id
             JOIN espacios e ON e.id = r.espacio_id
@@ -124,6 +166,7 @@ def obtener_datos_reserva(reserva_id):
     (
         id_reserva, codigo, fecha_evento, monto_total, estado,
         cliente_nombre, cliente_correo, espacio_nombre, total_pagado,
+        anticipada,
     ) = fila
 
     saldo = monto_total - total_pagado
@@ -137,6 +180,7 @@ def obtener_datos_reserva(reserva_id):
         "monto_total": monto_total,
         "total_pagado": total_pagado,
         "saldo": saldo,
+        "anticipada": bool(anticipada),
         "variables": {
             "nombre_cliente": cliente_nombre,
             "codigo_reserva": codigo or "",
@@ -197,6 +241,18 @@ PLANTILLA_ORIGINAL = {
     "despedida": "¡Gracias por confiar en nosotros!",
     "firma": "Equipo de reservas",
 }
+
+
+def plantilla_original(tipo=TIPO_CONFIRMACION):
+    """Texto con el que se crea el mensaje de ese tipo (restaurar)."""
+
+    if tipo == TIPO_ABONO:
+        return dict(PLANTILLA_ABONO_INICIAL)
+
+    if tipo == TIPO_ANTICIPADA:
+        return dict(PLANTILLA_ANTICIPADA_INICIAL)
+
+    return dict(PLANTILLA_ORIGINAL)
 
 
 def guardar_plantilla(
@@ -528,7 +584,7 @@ def enviar_correo(configuracion, contrasena, destinatario, asunto, cuerpo):
         ) from None
 
 
-def enviar_correo_prueba(destinatario):
+def enviar_correo_prueba(destinatario, tipo=TIPO_CONFIRMACION):
     """
     Envía la plantilla actual con datos de ejemplo, usando el
     remitente configurado. Sirve para comprobar el remitente y el
@@ -550,8 +606,8 @@ def enviar_correo_prueba(destinatario):
             "correo remitente."
         )
 
-    plantilla = obtener_plantilla()
-    asunto, cuerpo = armar_correo(plantilla, VARIABLES_EJEMPLO)
+    plantilla = obtener_plantilla(tipo)
+    asunto, cuerpo = armar_correo(plantilla, variables_ejemplo(tipo))
 
     enviar_correo(
         configuracion,
@@ -569,7 +625,8 @@ def enviar_correo_prueba(destinatario):
 
 
 def _tomar_turno_envio_automatico(
-    reserva_id, codigo, cliente_nombre, destinatario
+    reserva_id, codigo, cliente_nombre, destinatario,
+    tipo=TIPO_CONFIRMACION,
 ):
     """
     Reserva el ÚNICO envío automático permitido para esta reserva.
@@ -594,7 +651,7 @@ def _tomar_turno_envio_automatico(
                 """,
                 (
                     reserva_id, codigo, cliente_nombre,
-                    destinatario, TIPO_CONFIRMACION,
+                    destinatario, tipo,
                 ),
             )
             envio_id = cursor.lastrowid
@@ -611,7 +668,7 @@ def _tomar_turno_envio_automatico(
                   AND automatico = 1
                   AND estado = 'fallido'
                 """,
-                (codigo, TIPO_CONFIRMACION),
+                (codigo, tipo),
             ).fetchone()
 
             if fila is None:
@@ -675,6 +732,119 @@ def _cerrar_envio_automatico(envio_id, estado, error=None):
         conexion.close()
 
 
+def reserva_anticipada_saldada(reserva_id):
+    """
+    Indica si la reserva ya estaba confirmada de antemano (con
+    confirmación anticipada o confirmada a mano con saldo pendiente)
+    y ya no debe nada. Sirve para saber si un pago acaba de completar
+    una reserva así (en ese caso corresponde el correo de pago total).
+    """
+
+    try:
+        datos = obtener_datos_reserva(reserva_id)
+    except ValueError:
+        return False
+
+    return (
+        datos["estado"] == "confirmada"
+        and datos["saldo"] <= 0
+    )
+
+
+def evento_de_reserva_terminado(reserva_id):
+    """
+    Indica si el evento de la reserva ya terminó: su fecha ya pasó o
+    el evento ya está cerrado (espacio inactivo). Se usa para NO enviar
+    correos de pago cuando se cobra una deuda después del evento.
+    Si la reserva no existe, devuelve False.
+    """
+
+    hoy = datetime.now().date().isoformat()
+
+    conexion = conectar()
+
+    try:
+        fila = conexion.execute(
+            """
+            SELECT r.fecha_evento, e.activo
+            FROM reservas r
+            JOIN espacios e ON e.id = r.espacio_id
+            WHERE r.id = ?
+            """,
+            (reserva_id,),
+        ).fetchone()
+
+    finally:
+        conexion.close()
+
+    if fila is None:
+        return False
+
+    fecha_evento, activo = fila
+
+    if activo == 0:
+        return True
+
+    fecha_evento = (fecha_evento or "").strip()
+
+    return bool(fecha_evento) and fecha_evento < hoy
+
+
+def _cumple_condiciones_abono(datos):
+    """
+    True si la reserva está en el caso del correo de abono: sigue
+    pendiente, no es de confirmación anticipada, ya pagó el 50 % o
+    más del total y todavía debe saldo.
+    """
+
+    return (
+        datos["estado"] == "pendiente"
+        and not datos["anticipada"]
+        and datos["monto_total"] > 0
+        and datos["saldo"] > 0
+        and datos["total_pagado"] * 2 >= datos["monto_total"]
+    )
+
+
+def corresponde_correo_abono(reserva_id):
+    """
+    Indica si, después de un pago, hay que enviar el correo de abono:
+    se cumplen las condiciones y este correo todavía no se envió (ni
+    se está enviando) para esta reserva. Si un intento anterior
+    falló, vuelve a corresponder.
+    """
+
+    try:
+        datos = obtener_datos_reserva(reserva_id)
+    except ValueError:
+        return False
+
+    if not _cumple_condiciones_abono(datos):
+        return False
+
+    codigo = datos["codigo_reserva"] or f"ID-{reserva_id}"
+
+    conexion = conectar()
+
+    try:
+        ya_enviado = conexion.execute(
+            """
+            SELECT 1
+            FROM envios_correo
+            WHERE codigo_reserva = ?
+              AND tipo = ?
+              AND automatico = 1
+              AND estado IN ('pendiente', 'enviado')
+            """,
+            (codigo, TIPO_ABONO),
+        ).fetchone()
+
+    finally:
+        conexion.close()
+
+    return ya_enviado is None
+
+
 def enviar_correo_confirmacion_automatico(reserva_id):
     """
     Envía al cliente el correo de "reserva confirmada" usando el
@@ -698,7 +868,25 @@ def enviar_correo_confirmacion_automatico(reserva_id):
     except ValueError as error:
         return "omitido", str(error)
 
-    if datos["estado"] != "confirmada" or datos["saldo"] > 0:
+    # Qué correo corresponde:
+    #  - confirmada y sin saldo         -> pago total
+    #  - confirmada, con saldo y marcada
+    #    como anticipada                -> confirmación anticipada
+    #  - cualquier otro caso            -> no se envía
+    if datos["estado"] == "confirmada" and datos["saldo"] <= 0:
+        tipo = TIPO_CONFIRMACION
+
+    elif (
+        datos["estado"] == "confirmada"
+        and datos["saldo"] > 0
+        and datos["anticipada"]
+    ):
+        tipo = TIPO_ANTICIPADA
+
+    elif _cumple_condiciones_abono(datos):
+        tipo = TIPO_ABONO
+
+    else:
         return (
             "omitido",
             "La reserva no está confirmada y pagada por completo, "
@@ -709,7 +897,8 @@ def enviar_correo_confirmacion_automatico(reserva_id):
     destinatario = datos["correo_cliente"]
 
     envio_id = _tomar_turno_envio_automatico(
-        reserva_id, codigo, datos["cliente_nombre"], destinatario
+        reserva_id, codigo, datos["cliente_nombre"], destinatario,
+        tipo,
     )
 
     if envio_id is None:
@@ -748,7 +937,7 @@ def enviar_correo_confirmacion_automatico(reserva_id):
                 "correo remitente. Configúrala en la sección Correo."
             )
 
-        plantilla = obtener_plantilla()
+        plantilla = obtener_plantilla(tipo)
         asunto, cuerpo = armar_correo(plantilla, datos["variables"])
 
         enviar_correo(
@@ -777,6 +966,13 @@ def enviar_correo_confirmacion_automatico(reserva_id):
 # --------------------------------------------------
 # HISTORIAL DE ENVÍOS
 # --------------------------------------------------
+
+# Nombre de cada tipo de correo, para mostrarlo en el historial.
+ETIQUETAS_TIPO_ENVIO = {
+    TIPO_CONFIRMACION: "Pago completo (con código)",
+    TIPO_ANTICIPADA: "Confirmación anticipada (con código)",
+    TIPO_ABONO: "Abono (sin código)",
+}
 
 ETIQUETAS_ESTADO_ENVIO = {
     "pendiente": "Enviando...",
@@ -820,7 +1016,7 @@ def listar_envios_correo(limite=300):
         filas = conexion.execute(
             """
             SELECT id, reserva_id, codigo_reserva, cliente_nombre,
-                   destinatario, estado, error, actualizado_en
+                   destinatario, estado, error, actualizado_en, tipo
             FROM envios_correo
             ORDER BY actualizado_en DESC, id DESC
             LIMIT ?
@@ -842,6 +1038,10 @@ def listar_envios_correo(limite=300):
             "estado_texto": ETIQUETAS_ESTADO_ENVIO.get(fila[5], fila[5]),
             "error": fila[6] or "",
             "fecha": formatear_fecha_hora_local(fila[7]),
+            "tipo": fila[8] or "",
+            "tipo_texto": ETIQUETAS_TIPO_ENVIO.get(
+                fila[8], fila[8] or ""
+            ),
         }
         for fila in filas
     ]

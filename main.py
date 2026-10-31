@@ -4,6 +4,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QObject, Qt, Signal
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -41,6 +42,8 @@ from database.database import (
     listar_espacios,
     guardar_reserva,
     listar_reservas,
+    listar_ids_reservas_anticipadas,
+    confirmar_reserva_anticipada,
     listar_espacios_activos,
     contar_asistentes_reservados,
     guardar_pago,
@@ -57,19 +60,32 @@ from database.database import (
     guardar_espacio,
     actualizar_espacio,
     listar_espacios,
+    archivar_anticipadas_saldadas,
     archivar_eventos_vencidos,
+    listar_deudas_eventos_cerrados,
+    contar_deudores_evento,
     limpiar_evento_manualmente,
     buscar_cliente_por_datos_historicos,
+    listar_reservas_para_verificar,
+    marcar_ingreso_reserva,
 )
 
 
 from database.correos import (
+    corresponde_correo_abono,
     enviar_correo_confirmacion_automatico,
     recuperar_envios_correo_interrumpidos,
+    reserva_anticipada_saldada,
+    evento_de_reserva_terminado,
 )
 from database.correos_config import correo_valido
-from database.correos_db import inicializar_tablas_correos
+from database.correos_db import (
+    asegurar_plantilla_abono,
+    asegurar_plantilla_anticipada,
+    inicializar_tablas_correos,
+)
 from database.correos_dominio import corregir_correo, revisar_correo
+from aviso_celdas import AvisoTextoCortado
 from pantalla_correo import PaginaCorreo
 
 
@@ -301,6 +317,7 @@ class VentanaPrincipal(QMainWindow):
         self.pagina_pagos = self.crear_pagina_pagos()
         self.pagina_historial = self.crear_pagina_historial()
         self.pagina_correo = PaginaCorreo()
+        self.pagina_verificar = self.crear_pagina_verificar()
 
         self.paginas.addWidget(self.pagina_inicio)     # 0
         self.paginas.addWidget(self.pagina_clientes)   # 1
@@ -309,12 +326,14 @@ class VentanaPrincipal(QMainWindow):
         self.paginas.addWidget(self.pagina_pagos)      # 4
         self.paginas.addWidget(self.pagina_historial)  # 5
         self.paginas.addWidget(self.pagina_correo)     # 6
+        self.paginas.addWidget(self.pagina_verificar)  # 7
         secciones = [
             ("Inicio", 0),
             ("Correo", 6),
             ("Clientes", 1),
             ("Espacios", 2),
             ("Reservas", 3),
+            ("Verificar", 7),
             ("Pagos", 4),
             ("Historial", 5),
         ]
@@ -328,6 +347,10 @@ class VentanaPrincipal(QMainWindow):
             menu.addWidget(boton)
 
         menu.addStretch()
+
+        self.paginas.currentChanged.connect(
+            self._al_cambiar_pagina
+        )
 
         layout_principal.addLayout(menu, 1)
         layout_principal.addWidget(self.paginas, 5)
@@ -1322,6 +1345,19 @@ class VentanaPrincipal(QMainWindow):
         espacio_id = int(item_id.text())
         nombre = item_nombre.text() if item_nombre else "Sin nombre"
 
+        deudores_previos = contar_deudores_evento(espacio_id)
+
+        if deudores_previos:
+            aviso_deudores = (
+                f"ATENCIÓN: {deudores_previos} reserva(s) con "
+                "confirmación anticipada todavía deben saldo. Esas NO "
+                "se archivan: siguen en Reservas (pestaña Todas) y en "
+                "Pagos hasta que paguen, y el evento se cierra pero "
+                "esas reservas se conservan. "
+            )
+        else:
+            aviso_deudores = ""
+
         respuesta = QMessageBox.question(
             self,
             "Confirmar cierre del evento",
@@ -1331,7 +1367,8 @@ class VentanaPrincipal(QMainWindow):
             "confirmadas y canceladas. Después se eliminarán los registros "
             "operativos y el evento se eliminará por completo de la lista. "
             "Si no tiene reservas, se eliminará sin crear historial. "
-            "Esta acción no se puede deshacer.",
+            + aviso_deudores
+            + "Esta acción no se puede deshacer.",
             QMessageBox.StandardButton.Yes
             | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -1346,18 +1383,34 @@ class VentanaPrincipal(QMainWindow):
             self.actualizar_tabla_espacios()
             self.actualizar_opciones_reserva()
             self.actualizar_tabla_historial()
+            self.actualizar_tabla_reservas()
 
-            if cantidad == 0:
+            deudores = contar_deudores_evento(espacio_id)
+
+            if cantidad == 0 and deudores == 0:
                 mensaje = (
                     f"El evento '{nombre}' se eliminó completamente "
                     "porque no tenía reservas."
                 )
             else:
-                mensaje = (
-                    f"El evento '{nombre}' se cerró correctamente.\n"
-                    f"Reservas archivadas: {cantidad}.\n"
-                    "Los datos y pagos quedaron conservados en el historial."
-                )
+                mensaje = f"El evento '{nombre}' se cerró correctamente."
+
+                if cantidad:
+                    mensaje += (
+                        f"\nReservas archivadas: {cantidad}.\n"
+                        "Los datos y pagos quedaron conservados en el "
+                        "historial."
+                    )
+
+                if deudores:
+                    mensaje += (
+                        f"\n\nQuedaron {deudores} reserva(s) con "
+                        "confirmación anticipada sin pagar completo. "
+                        "No se archivaron: siguen en Reservas (pestaña "
+                        "Todas) y en Pagos. Cuando paguen todo, se "
+                        "archivarán solas la próxima vez que abras la "
+                        "aplicación."
+                    )
 
             QMessageBox.information(
                 self,
@@ -1472,11 +1525,11 @@ class VentanaPrincipal(QMainWindow):
         botones_estado = QHBoxLayout()
 
         boton_confirmar = QPushButton(
-            "Confirmar reserva seleccionada"
+            "Confirmación anticipada de la reserva seleccionada"
         )
         boton_confirmar.setMinimumHeight(40)
         boton_confirmar.clicked.connect(
-            lambda: self.cambiar_estado_reserva("confirmada")
+            self.confirmar_anticipada_reserva_seleccionada
         )
 
         boton_cancelar = QPushButton(
@@ -1695,6 +1748,7 @@ class VentanaPrincipal(QMainWindow):
     def actualizar_tabla_reservas(self):
         reservas = listar_reservas()
         espacios = listar_espacios_activos()
+        ids_anticipadas = listar_ids_reservas_anticipadas()
 
         # Recordar qué pestaña estaba seleccionada
         pestana_anterior = self.pestanas_reservas.tabText(
@@ -1752,6 +1806,16 @@ class VentanaPrincipal(QMainWindow):
                 cliente_id,
             ) = reserva
 
+            # Mientras deba saldo, una reserva con confirmación
+            # anticipada se ve distinta de una pagada completa.
+            if (
+                reserva_id in ids_anticipadas
+                and monto_total - total_pagado > 0
+            ):
+                estado_visible = "confirmada (anticipada)"
+            else:
+                estado_visible = estado
+
             valores = [
                 reserva_id,
                 codigo,
@@ -1762,7 +1826,7 @@ class VentanaPrincipal(QMainWindow):
                 formato_pesos(monto_total),
                 formato_pesos(total_pagado),
                 formato_pesos(monto_total - total_pagado),
-                estado,
+                estado_visible,
             ]
 
             datos_cliente = {
@@ -1829,28 +1893,71 @@ class VentanaPrincipal(QMainWindow):
             else "cancelar"
         )
 
+        texto_pregunta = f"¿Deseas {accion} la reserva seleccionada?"
+
+        if nuevo_estado == "confirmada":
+            texto_pregunta += (
+                "\n\nSi la reserva está pendiente, el cliente "
+                "recibirá el correo con su código de reserva, aunque "
+                "todavía tenga saldo por pagar. El saldo se cobra "
+                "después desde Pagos."
+            )
+
         respuesta = QMessageBox.question(
             self,
             "Confirmar acción",
-            f"¿Deseas {accion} la reserva seleccionada?",
+            texto_pregunta,
         )
 
         if respuesta != QMessageBox.StandardButton.Yes:
             return
 
         try:
-            actualizar_estado_reserva(reserva_id, nuevo_estado)
+            enviar_correo = False
+            saldo = 0
+
+            if nuevo_estado == "confirmada":
+                # Confirmación forzosa: al cliente le llega su reserva
+                # con el código aunque todavía deba saldo; después se
+                # cobra desde Pagos.
+                try:
+                    saldo = confirmar_reserva_anticipada(reserva_id)
+                    enviar_correo = True
+                except ValueError:
+                    # Cancelada o ya confirmada: el cambio manual de
+                    # siempre.
+                    actualizar_estado_reserva(reserva_id, nuevo_estado)
+            else:
+                actualizar_estado_reserva(reserva_id, nuevo_estado)
 
             self.actualizar_tabla_reservas()
             self.actualizar_opciones_pago()
             self.actualizar_resumen_general()
             self.actualizar_calculo_total_reserva()
 
+            texto = f"La reserva ahora está en estado: {nuevo_estado}."
+
+            if enviar_correo and saldo > 0:
+                texto += (
+                    "\n\nQuedó confirmada con un saldo pendiente de "
+                    f"{formato_pesos(saldo)}. Se enviará al cliente el "
+                    "correo con el código de reserva; el saldo se "
+                    "cobra después desde Pagos."
+                )
+            elif enviar_correo:
+                texto += (
+                    "\n\nSe enviará al cliente el correo de "
+                    "confirmación."
+                )
+
             QMessageBox.information(
                 self,
                 "Estado actualizado",
-                f"La reserva ahora está en estado: {nuevo_estado}.",
+                texto,
             )
+
+            if enviar_correo:
+                self.iniciar_envio_correo_confirmacion(reserva_id)
 
         except Exception as error:
             QMessageBox.critical(
@@ -1859,6 +1966,110 @@ class VentanaPrincipal(QMainWindow):
                 f"No se pudo actualizar la reserva:\n{error}",
             )
     
+    def confirmar_anticipada_reserva_seleccionada(self):
+        tabla = self.pestanas_reservas.currentWidget()
+
+        if tabla is None:
+            return
+
+        fila = tabla.currentRow()
+
+        if fila < 0:
+            QMessageBox.warning(
+                self,
+                "Selecciona una reserva",
+                "Selecciona una reserva de la pestaña actual.",
+            )
+            return
+
+        item_id = tabla.item(fila, 0)
+
+        if item_id is None:
+            return
+
+        reserva_id = int(item_id.text())
+
+        item_codigo = tabla.item(fila, 1)
+        item_cliente = tabla.item(fila, 2)
+        item_saldo = tabla.item(fila, 8)
+        item_estado = tabla.item(fila, 9)
+
+        codigo = item_codigo.text() if item_codigo else ""
+        cliente = item_cliente.text() if item_cliente else ""
+        saldo_texto = item_saldo.text() if item_saldo else ""
+        estado = (
+            item_estado.text().strip().lower() if item_estado else ""
+        )
+
+        if not estado.startswith("pendiente"):
+            QMessageBox.warning(
+                self,
+                "Reserva no pendiente",
+                "La confirmación anticipada solo se aplica a "
+                "reservas en estado 'pendiente'.",
+            )
+            return
+
+        respuesta = QMessageBox.question(
+            self,
+            "Confirmación anticipada",
+            f"La reserva {codigo} de {cliente} todavía tiene un "
+            f"saldo pendiente de {saldo_texto}.\n\n"
+            "Se confirmará como CONFIRMACIÓN ANTICIPADA: la reserva "
+            "queda confirmada aunque el cliente aún deba ese saldo.\n\n"
+            "¿Deseas continuar?",
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+
+        if respuesta != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            saldo = confirmar_reserva_anticipada(reserva_id)
+
+            self.actualizar_tabla_reservas()
+            self.actualizar_opciones_pago()
+            self.actualizar_resumen_general()
+            self.actualizar_calculo_total_reserva()
+
+            if saldo > 0:
+                texto = (
+                    "La reserva quedó con confirmación anticipada.\n"
+                    f"Saldo pendiente: {formato_pesos(saldo)}.\n\n"
+                    "Se enviará al cliente el correo con el código "
+                    "de reserva."
+                )
+            else:
+                texto = (
+                    "La reserva ya no tenía saldo pendiente y quedó "
+                    "confirmada."
+                )
+
+            QMessageBox.information(
+                self,
+                "Reserva confirmada",
+                texto,
+            )
+
+            if saldo > 0:
+                self.iniciar_envio_correo_confirmacion(reserva_id)
+
+        except ValueError as error:
+            QMessageBox.warning(
+                self,
+                "No se pudo confirmar",
+                str(error),
+            )
+
+        except Exception as error:
+            QMessageBox.critical(
+                self,
+                "Error",
+                f"No se pudo confirmar la reserva:\n{error}",
+            )
+
     def eliminar_reserva_cancelada(self):
         tabla = self.pestanas_reservas.currentWidget()
 
@@ -1963,10 +2174,430 @@ class VentanaPrincipal(QMainWindow):
         )
     
     # --------------------------------------------------
+    # VERIFICAR RESERVAS (DÍA DEL EVENTO)
+    # --------------------------------------------------
+
+    def crear_pagina_verificar(self):
+        pagina = QWidget()
+        layout = QVBoxLayout(pagina)
+
+        layout.addWidget(
+            self.crear_titulo("Verificar reservas del evento")
+        )
+
+        fila_filtros = QHBoxLayout()
+
+        self.combo_espacio_verificar = QComboBox()
+        self.combo_espacio_verificar.setMinimumHeight(34)
+        self.combo_espacio_verificar.currentIndexChanged.connect(
+            self.actualizar_tabla_verificar
+        )
+
+        self.input_filtro_verificar = QLineEdit()
+        self.input_filtro_verificar.setMinimumHeight(34)
+        self.input_filtro_verificar.setPlaceholderText(
+            "Escribe el código (o parte de él), el nombre o el correo…"
+        )
+        self.input_filtro_verificar.setClearButtonEnabled(True)
+        self.input_filtro_verificar.textChanged.connect(
+            self.filtrar_tabla_verificar
+        )
+
+        fila_filtros.addWidget(QLabel("Espacio:"))
+        fila_filtros.addWidget(self.combo_espacio_verificar, 1)
+        fila_filtros.addWidget(QLabel("Buscar:"))
+        fila_filtros.addWidget(self.input_filtro_verificar, 2)
+        layout.addLayout(fila_filtros)
+
+        self.label_resultado_verificar = QLabel("")
+        self.label_resultado_verificar.setMinimumHeight(40)
+        self.label_resultado_verificar.setWordWrap(True)
+        layout.addWidget(self.label_resultado_verificar)
+
+        self.label_resumen_verificar = QLabel("")
+        self.label_resumen_verificar.setStyleSheet(
+            "font-weight: bold;"
+        )
+        layout.addWidget(self.label_resumen_verificar)
+
+        # Lista 1: las que faltan por ingresar.
+        titulo_pendientes = QLabel("Faltan por ingresar")
+        titulo_pendientes.setStyleSheet(
+            "font-weight: bold; font-size: 14px;"
+        )
+        layout.addWidget(titulo_pendientes)
+
+        self.tabla_pendientes_verificar = self.crear_tabla(
+            ["Marcar", "Cliente", "Correo", "Personas", "Código de reserva"]
+        )
+        self._configurar_tabla_verificar(self.tabla_pendientes_verificar)
+        self.tabla_pendientes_verificar.cellClicked.connect(
+            lambda fila, columna: self._cambiar_ingreso_verificar(
+                self.tabla_pendientes_verificar, fila, columna, True
+            )
+        )
+        layout.addWidget(self.tabla_pendientes_verificar, 3)
+
+        # Lista 2: las que ya fueron comprobadas.
+        titulo_comprobadas = QLabel(
+            "Ya comprobadas (ya están dentro del evento)"
+        )
+        titulo_comprobadas.setStyleSheet(
+            "font-weight: bold; font-size: 14px;"
+        )
+        layout.addWidget(titulo_comprobadas)
+
+        self.tabla_comprobadas_verificar = self.crear_tabla(
+            ["Deshacer", "Cliente", "Correo", "Personas", "Código de reserva"]
+        )
+        self._configurar_tabla_verificar(self.tabla_comprobadas_verificar)
+        self.tabla_comprobadas_verificar.cellClicked.connect(
+            lambda fila, columna: self._cambiar_ingreso_verificar(
+                self.tabla_comprobadas_verificar, fila, columna, False
+            )
+        )
+        layout.addWidget(self.tabla_comprobadas_verificar, 2)
+
+        self.filas_verificar = []
+
+        return pagina
+
+    def _configurar_tabla_verificar(self, tabla):
+        """Letra y filas compactas; el código nunca se corta."""
+        fuente = tabla.font()
+        fuente.setPointSize(11)
+        tabla.setFont(fuente)
+        tabla.verticalHeader().setDefaultSectionSize(30)
+
+        cabecera = tabla.horizontalHeader()
+        cabecera.setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents
+        )
+        cabecera.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        cabecera.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+
+    def _al_cambiar_pagina(self, indice):
+        """Recarga los datos cada vez que se abre la página Verificar."""
+        if self.paginas.widget(indice) is self.pagina_verificar:
+            self.refrescar_pagina_verificar()
+
+    def refrescar_pagina_verificar(self):
+        """Recarga la lista de espacios y las reservas de la página."""
+        espacio_actual = self.combo_espacio_verificar.currentData()
+
+        if espacio_actual is None:
+            espacio_actual = 0
+
+        self.combo_espacio_verificar.blockSignals(True)
+        self.combo_espacio_verificar.clear()
+        self.combo_espacio_verificar.addItem("Todos los espacios", 0)
+
+        for espacio in listar_espacios_activos():
+            self.combo_espacio_verificar.addItem(espacio[1], espacio[0])
+
+        indice = self.combo_espacio_verificar.findData(espacio_actual)
+        self.combo_espacio_verificar.setCurrentIndex(
+            indice if indice >= 0 else 0
+        )
+        self.combo_espacio_verificar.blockSignals(False)
+
+        self.actualizar_tabla_verificar()
+
+    def actualizar_tabla_verificar(self, *args):
+        """Carga las reservas del espacio elegido y aplica el filtro."""
+        espacio_id = self.combo_espacio_verificar.currentData() or None
+        self.filas_verificar = listar_reservas_para_verificar(espacio_id)
+        self.filtrar_tabla_verificar()
+
+    @staticmethod
+    def _normalizar_busqueda(texto):
+        """Minúsculas y sin espacios ni guiones, para comparar códigos."""
+        return "".join(
+            caracter
+            for caracter in str(texto or "").lower()
+            if caracter not in " -_"
+        )
+
+    def _mostrar_resultado_verificar(self, texto, color_fondo, color_texto):
+        self.label_resultado_verificar.setText(texto)
+
+        if color_fondo is None:
+            self.label_resultado_verificar.setStyleSheet("")
+            return
+
+        self.label_resultado_verificar.setStyleSheet(
+            f"background-color: {color_fondo}; color: {color_texto}; "
+            "border-radius: 6px; padding: 6px; "
+            "font-size: 14px; font-weight: bold;"
+        )
+
+    def _llenar_tabla_verificar(self, tabla, filas, simbolo, ayuda):
+        """Dibuja una de las dos listas (pendientes o comprobadas)."""
+        tabla.setRowCount(len(filas))
+
+        for indice, fila in enumerate(filas):
+            (
+                reserva_id,
+                codigo,
+                cliente,
+                correo,
+                espacio,
+                asistentes,
+                monto_total,
+                total_pagado,
+                estado,
+                ingreso,
+            ) = fila
+
+            self.agregar_fila_tabla(
+                tabla,
+                indice,
+                [simbolo, cliente, correo, asistentes, codigo],
+            )
+
+            # Primera columna: el "ticket" que se toca para marcar.
+            item_marca = tabla.item(indice, 0)
+            item_marca.setData(Qt.ItemDataRole.UserRole, reserva_id)
+            item_marca.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            item_marca.setToolTip(ayuda)
+            fuente_marca = item_marca.font()
+            fuente_marca.setPointSize(16)
+            item_marca.setFont(fuente_marca)
+
+            tabla.item(indice, 3).setTextAlignment(
+                Qt.AlignmentFlag.AlignCenter
+            )
+
+            # El código va en negrita para que se vea bien.
+            item_codigo = tabla.item(indice, 4)
+            fuente_codigo = item_codigo.font()
+            fuente_codigo.setBold(True)
+            item_codigo.setFont(fuente_codigo)
+
+    def filtrar_tabla_verificar(self, *args):
+        """Reparte las reservas confirmadas en las dos listas y filtra."""
+        texto_escrito = self.input_filtro_verificar.text().strip()
+        texto = self._normalizar_busqueda(texto_escrito)
+
+        def coincide(fila):
+            if not texto:
+                return True
+            return any(
+                texto in self._normalizar_busqueda(campo)
+                for campo in (fila[1], fila[2], fila[3])
+            )
+
+        # Solo las reservas CONFIRMADAS pueden ingresar. Una reserva se
+        # confirma al pagar el total o cuando se confirma a mano en la
+        # página Reservas.
+        habilitadas = [
+            f for f in self.filas_verificar if f[8] == "confirmada"
+        ]
+        pendientes_todas = [f for f in habilitadas if not f[9]]
+        comprobadas_todas = [f for f in habilitadas if f[9]]
+
+        # Resumen: no depende de lo que se escriba en el buscador.
+        personas_faltan = sum(f[5] for f in pendientes_todas)
+        personas_dentro = sum(f[5] for f in comprobadas_todas)
+        self.label_resumen_verificar.setText(
+            f"Faltan por ingresar: {len(pendientes_todas)} reserva(s), "
+            f"{personas_faltan} persona(s)     |     "
+            f"Ya dentro del evento: {len(comprobadas_todas)} reserva(s), "
+            f"{personas_dentro} persona(s)"
+        )
+
+        pendientes = [f for f in pendientes_todas if coincide(f)]
+        comprobadas = [f for f in comprobadas_todas if coincide(f)]
+
+        # Las reservas no confirmadas (pendientes de pago) y las
+        # canceladas no se muestran en las listas; solo sirven para
+        # avisar si alguien presenta su código.
+        no_habilitadas = []
+        if texto:
+            no_habilitadas = [
+                f
+                for f in self.filas_verificar
+                if f[8] != "confirmada" and coincide(f)
+            ]
+
+        self._llenar_tabla_verificar(
+            self.tabla_pendientes_verificar,
+            pendientes,
+            "☐",
+            "Clic para marcar como comprobada",
+        )
+        self._llenar_tabla_verificar(
+            self.tabla_comprobadas_verificar,
+            comprobadas,
+            "☑",
+            "Clic para devolverla a «Faltan por ingresar»",
+        )
+
+        # Mensaje de resultado.
+        if not texto:
+            self._mostrar_resultado_verificar(
+                "Escribe el código, el nombre o el correo para buscar. "
+                "Solo aparecen las reservas confirmadas.",
+                None,
+                None,
+            )
+            return
+
+        visibles = len(pendientes) + len(comprobadas)
+
+        # Ninguna reserva confirmada coincide.
+        if visibles == 0:
+            if not no_habilitadas:
+                self._mostrar_resultado_verificar(
+                    "No se encontró ninguna reserva con "
+                    f"«{texto_escrito}».",
+                    "#fdecea",
+                    "#922b21",
+                )
+            elif len(no_habilitadas) == 1:
+                fila = no_habilitadas[0]
+
+                if fila[8] == "cancelada":
+                    self._mostrar_resultado_verificar(
+                        f"Reserva CANCELADA: {fila[2]} — {fila[1]}. "
+                        "No debería ingresar.",
+                        "#fdecea",
+                        "#922b21",
+                    )
+                else:
+                    saldo = fila[6] - fila[7]
+                    deuda = (
+                        f" Le faltan {formato_pesos(saldo)} por pagar."
+                        if saldo > 0
+                        else ""
+                    )
+                    self._mostrar_resultado_verificar(
+                        f"Reserva PENDIENTE (aún no confirmada): "
+                        f"{fila[2]} — {fila[1]}.{deuda} No aparece en "
+                        "las listas hasta que se confirme.",
+                        "#fef5e7",
+                        "#9c640c",
+                    )
+            else:
+                self._mostrar_resultado_verificar(
+                    f"{len(no_habilitadas)} reservas no confirmadas o "
+                    "canceladas coinciden. Sigue escribiendo para dejar "
+                    "solo una.",
+                    "#fdecea",
+                    "#922b21",
+                )
+            return
+
+        if visibles > 1:
+            self._mostrar_resultado_verificar(
+                f"{visibles} reservas coinciden. "
+                "Sigue escribiendo para dejar solo una.",
+                "#eaf2fb",
+                "#1b4f72",
+            )
+            return
+
+        # Exactamente una reserva confirmada coincide.
+        aviso_extra = (
+            " Ojo: también coincide una reserva no confirmada o cancelada."
+            if no_habilitadas
+            else ""
+        )
+
+        if comprobadas:
+            fila = comprobadas[0]
+            self._mostrar_resultado_verificar(
+                f"YA COMPROBADA: {fila[2]} — {fila[1]}. "
+                f"Esta reserva ya está dentro del evento.{aviso_extra}",
+                "#fef5e7",
+                "#9c640c",
+            )
+            return
+
+        fila = pendientes[0]
+        self.tabla_pendientes_verificar.selectRow(0)
+        saldo = fila[6] - fila[7]
+        detalle = (
+            f"Reserva encontrada: {fila[2]} — {fila[1]} "
+            f"({fila[5]} persona(s), {fila[4]})."
+        )
+
+        if saldo > 0:
+            self._mostrar_resultado_verificar(
+                f"{detalle} Tiene saldo pendiente de "
+                f"{formato_pesos(saldo)}. Clic en ☐ para marcarla."
+                f"{aviso_extra}",
+                "#fef5e7",
+                "#9c640c",
+            )
+        else:
+            self._mostrar_resultado_verificar(
+                f"{detalle} Pagada completa. Clic en ☐ para marcarla."
+                f"{aviso_extra}",
+                "#e9f7ef",
+                "#1d6f42",
+            )
+
+    def _cambiar_ingreso_verificar(self, tabla, fila, columna, ingreso):
+        """Clic en la primera columna: marca o desmarca la reserva."""
+        if columna != 0:
+            return
+
+        item = tabla.item(fila, 0)
+
+        if item is None:
+            return
+
+        reserva_id = item.data(Qt.ItemDataRole.UserRole)
+        datos = next(
+            (f for f in self.filas_verificar if f[0] == reserva_id),
+            None,
+        )
+
+        if datos is None:
+            return
+
+        try:
+            marcar_ingreso_reserva(reserva_id, ingreso)
+        except Exception as error:
+            QMessageBox.warning(
+                self,
+                "No se pudo guardar",
+                f"No se pudo guardar la marca de la reserva:\n{error}",
+            )
+            return
+
+        # Se limpia el buscador para revisar a la siguiente persona.
+        self.input_filtro_verificar.blockSignals(True)
+        self.input_filtro_verificar.clear()
+        self.input_filtro_verificar.blockSignals(False)
+
+        self.actualizar_tabla_verificar()
+
+        if ingreso:
+            self._mostrar_resultado_verificar(
+                f"Comprobada: {datos[2]} — {datos[1]}. "
+                "Ya está dentro del evento.",
+                "#e9f7ef",
+                "#1d6f42",
+            )
+        else:
+            self._mostrar_resultado_verificar(
+                f"Devuelta a «Faltan por ingresar»: "
+                f"{datos[2]} — {datos[1]}.",
+                "#eaf2fb",
+                "#1b4f72",
+            )
+
+        self.input_filtro_verificar.setFocus()
+
+    # --------------------------------------------------
     # HISTORIAL DE EVENTOS Y PAGOS
     # --------------------------------------------------
 
     def crear_pagina_historial(self):
+        from PySide6.QtWidgets import QTabWidget
+
         pagina = QWidget()
         layout = QVBoxLayout(pagina)
 
@@ -1976,8 +2607,10 @@ class VentanaPrincipal(QMainWindow):
 
         descripcion = QLabel(
             "Consulta eventos archivados, sus datos y los pagos "
-            "conservados. Este historial no se elimina al limpiar "
-            "las reservas operativas."
+            "conservados. En la pestaña Con deuda pendiente aparecen "
+            "las reservas de eventos cerrados que todavía deben dinero. "
+            "Este historial no se elimina al limpiar las reservas "
+            "operativas."
         )
         descripcion.setWordWrap(True)
         layout.addWidget(descripcion)
@@ -2000,7 +2633,13 @@ class VentanaPrincipal(QMainWindow):
 
         layout.addLayout(filtro_layout)
 
-        layout.addWidget(QLabel("Eventos archivados"))
+        self.pestanas_historial = QTabWidget()
+
+        # ----- Pestaña 1: pagos completos (lo archivado) -----
+        pestana_completos = QWidget()
+        layout_completos = QVBoxLayout(pestana_completos)
+
+        layout_completos.addWidget(QLabel("Eventos archivados"))
 
         self.tabla_historial = self.crear_tabla(
             [
@@ -2025,9 +2664,9 @@ class VentanaPrincipal(QMainWindow):
             self.actualizar_tabla_pagos_historial
         )
         self.conectar_doble_clic_cliente(self.tabla_historial, 2)
-        layout.addWidget(self.tabla_historial)
+        layout_completos.addWidget(self.tabla_historial)
 
-        layout.addWidget(QLabel("Pagos del evento seleccionado"))
+        layout_completos.addWidget(QLabel("Pagos del evento seleccionado"))
 
         self.tabla_pagos_historial = self.crear_tabla(
             [
@@ -2039,7 +2678,44 @@ class VentanaPrincipal(QMainWindow):
             ]
         )
         self.conectar_doble_clic_cliente(self.tabla_pagos_historial, 4)
-        layout.addWidget(self.tabla_pagos_historial)
+        layout_completos.addWidget(self.tabla_pagos_historial)
+
+        self.pestanas_historial.addTab(
+            pestana_completos,
+            "Pagos completos",
+        )
+
+        # ----- Pestaña 2: reservas con deuda pendiente -----
+        pestana_deudas = QWidget()
+        layout_deudas = QVBoxLayout(pestana_deudas)
+
+        self.label_resumen_deudas = QLabel("")
+        self.label_resumen_deudas.setWordWrap(True)
+        layout_deudas.addWidget(self.label_resumen_deudas)
+
+        self.tabla_deudas_historial = self.crear_tabla(
+            [
+                "ID",
+                "Código",
+                "Cliente",
+                "Espacio",
+                "Fecha del evento",
+                "Monto total",
+                "Total pagado",
+                "Saldo pendiente",
+                "Estado",
+                "Confirmación anticipada",
+            ]
+        )
+        self.conectar_doble_clic_cliente(self.tabla_deudas_historial, 2)
+        layout_deudas.addWidget(self.tabla_deudas_historial)
+
+        self.pestanas_historial.addTab(
+            pestana_deudas,
+            "Con deuda pendiente",
+        )
+
+        layout.addWidget(self.pestanas_historial)
 
         return pagina
 
@@ -2120,6 +2796,15 @@ class VentanaPrincipal(QMainWindow):
                 valores,
             )
 
+            # Ventanita con el motivo completo al pasar el mouse.
+            item_motivo = self.tabla_historial.item(fila, 10)
+            if item_motivo is not None and item_motivo.text():
+                from html import escape as escapar_html
+
+                item_motivo.setToolTip(
+                    "<p>" + escapar_html(item_motivo.text()) + "</p>"
+                )
+
             self.marcar_celda_cliente(
                 self.tabla_historial,
                 fila,
@@ -2133,6 +2818,8 @@ class VentanaPrincipal(QMainWindow):
             )
 
         self.tabla_historial.clearSelection()
+
+        self.actualizar_tabla_deudas_historial()
 
     def actualizar_tabla_pagos_historial(self):
         if not hasattr(self, "tabla_pagos_historial"):
@@ -2192,6 +2879,93 @@ class VentanaPrincipal(QMainWindow):
                     datos_cliente,
                 )
   
+    def actualizar_tabla_deudas_historial(self):
+        """Llena la pestaña Con deuda pendiente del Historial."""
+
+        if not hasattr(self, "tabla_deudas_historial"):
+            return
+
+        espacio = self.combo_filtro_historial.currentText()
+
+        if espacio == "Todos los espacios":
+            deudas = listar_deudas_eventos_cerrados()
+        else:
+            deudas = listar_deudas_eventos_cerrados(espacio)
+
+        self.tabla_deudas_historial.setRowCount(len(deudas))
+
+        saldo_total = 0
+
+        for fila, deuda in enumerate(deudas):
+            (
+                reserva_id,
+                codigo,
+                cliente,
+                telefono,
+                correo,
+                espacio_nombre,
+                fecha_evento,
+                monto_total,
+                total_pagado,
+                saldo,
+                estado,
+                anticipada,
+                cliente_id,
+            ) = deuda
+
+            saldo_total += saldo
+
+            valores = [
+                reserva_id,
+                codigo,
+                cliente,
+                espacio_nombre,
+                fecha_evento,
+                formato_pesos(monto_total),
+                formato_pesos(total_pagado),
+                formato_pesos(saldo),
+                estado,
+                "Sí" if anticipada else "No",
+            ]
+
+            self.agregar_fila_tabla(
+                self.tabla_deudas_historial,
+                fila,
+                valores,
+            )
+
+            self.marcar_celda_cliente(
+                self.tabla_deudas_historial,
+                fila,
+                2,
+                {
+                    "cliente_id": cliente_id,
+                    "nombre": cliente,
+                    "telefono": telefono,
+                    "correo": correo,
+                },
+            )
+
+        cantidad = len(deudas)
+
+        self.pestanas_historial.setTabText(
+            1,
+            f"Con deuda pendiente ({cantidad})",
+        )
+
+        if cantidad:
+            self.label_resumen_deudas.setText(
+                f"{cantidad} reserva(s) con saldo por pagar. "
+                f"Total pendiente: {formato_pesos(saldo_total)}. "
+                "Para registrar un pago, ve a la pantalla Pagos."
+            )
+        else:
+            self.label_resumen_deudas.setText(
+                "No hay deudas pendientes en eventos cerrados."
+            )
+
+        self.tabla_deudas_historial.clearSelection()
+
     def crear_pagina_pagos(self):
         pagina = QWidget()
         layout = QVBoxLayout(pagina)
@@ -2375,12 +3149,59 @@ class VentanaPrincipal(QMainWindow):
         try:
             confirmada_ahora = guardar_pago(reserva_id, monto, metodo)
 
+            # Una reserva con confirmación anticipada ya estaba
+            # confirmada: aquí se detecta que este pago la dejó
+            # pagada por completo.
+            saldada_anticipada = (
+                not confirmada_ahora
+                and reserva_anticipada_saldada(reserva_id)
+            )
+
+            # Abono: este pago dejó la reserva con el 50 % o más
+            # pagado, sin completar el total (todavía sin código).
+            abono_ahora = (
+                not confirmada_ahora
+                and not saldada_anticipada
+                and corresponde_correo_abono(reserva_id)
+            )
+
+            # Si el evento ya terminó (fecha pasada o evento cerrado),
+            # este pago solo salda una deuda: el cliente ya recibió su
+            # reserva con el código, así que no se envía ningún correo.
+            evento_terminado = evento_de_reserva_terminado(reserva_id)
+
+            if evento_terminado:
+                confirmada_ahora = False
+                saldada_anticipada = False
+                abono_ahora = False
+
             texto_pago = "El pago se guardó correctamente."
+
+            if evento_terminado:
+                texto_pago += (
+                    "\n\nEl evento ya terminó, por eso no se envía "
+                    "ningún correo al cliente."
+                )
 
             if confirmada_ahora:
                 texto_pago += (
                     "\n\nLa reserva quedó confirmada. Se enviará el "
                     "correo de confirmación al cliente."
+                )
+
+            elif saldada_anticipada:
+                texto_pago += (
+                    "\n\nLa reserva, que estaba confirmada con saldo "
+                    "pendiente, quedó pagada por completo. Se enviará "
+                    "el correo de confirmación de pago al cliente."
+                )
+
+            elif abono_ahora:
+                texto_pago += (
+                    "\n\nLa reserva ya tiene el 50 % o más pagado. "
+                    "Se enviará al cliente el correo de abono (sin "
+                    "código de reserva; el código se envía al "
+                    "completar el pago)."
                 )
 
             QMessageBox.information(
@@ -2389,8 +3210,18 @@ class VentanaPrincipal(QMainWindow):
                 texto_pago,
             )
 
-            if confirmada_ahora:
+            correo_en_curso = (
+                confirmada_ahora
+                or saldada_anticipada
+                or abono_ahora
+            )
+
+            if correo_en_curso:
                 self.iniciar_envio_correo_confirmacion(reserva_id)
+            else:
+                # Sin correo en camino: si la reserva quedó saldada en
+                # un evento cerrado, pasa ya al historial.
+                self.archivar_saldadas_y_refrescar()
 
             self.input_monto_pago.clear()
             self.actualizar_opciones_pago()
@@ -2415,6 +3246,75 @@ class VentanaPrincipal(QMainWindow):
             )
 
     
+    def archivar_saldadas_y_refrescar(self):
+        """
+        Mueve al historial las reservas de eventos cerrados que ya
+        pagaron todo y actualiza las pantallas que muestran pagos.
+        """
+
+        try:
+            archivar_anticipadas_saldadas()
+
+        except Exception as error:
+            self.statusBar().showMessage(
+                "No se pudo archivar la reserva saldada "
+                f"({type(error).__name__}).",
+                15000,
+            )
+
+        self.actualizar_opciones_pago()
+        self.actualizar_tabla_pagos()
+        self.actualizar_tabla_reservas()
+        self.actualizar_resumen_general()
+        self.actualizar_resumen_pagos()
+        self.actualizar_historial_completo()
+
+    def closeEvent(self, event):
+        """
+        Si se está enviando un correo al cliente, espera a que termine
+        antes de cerrar. Los envíos corren en un hilo de fondo y, si la
+        aplicación se cierra a la mitad, el correo se pierde.
+        """
+
+        import time
+
+        segundos_maximos = 30
+
+        hilos = [
+            h for h in getattr(self, "_hilos_correo", [])
+            if h.is_alive()
+        ]
+
+        if hilos:
+            titulo_original = self.windowTitle()
+            self.setWindowTitle("Terminando de enviar el correo...")
+            QApplication.processEvents()
+
+            limite = time.monotonic() + segundos_maximos
+
+            for hilo in hilos:
+                hilo.join(max(0.0, limite - time.monotonic()))
+
+            if any(h.is_alive() for h in hilos):
+                respuesta = QMessageBox.question(
+                    self,
+                    "Correo en proceso",
+                    "Un correo todavía no terminó de enviarse. Si cierras "
+                    "ahora, podría no llegar al cliente (después podrás "
+                    "reintentarlo desde Correo > Historial).\n\n"
+                    "¿Cerrar de todos modos?",
+                    QMessageBox.StandardButton.Yes
+                    | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+
+                if respuesta != QMessageBox.StandardButton.Yes:
+                    self.setWindowTitle(titulo_original)
+                    event.ignore()
+                    return
+
+        event.accept()
+
     def iniciar_envio_correo_confirmacion(self, reserva_id):
         """Envía el correo de confirmación sin congelar la ventana."""
 
@@ -2425,6 +3325,14 @@ class VentanaPrincipal(QMainWindow):
                 daemon=True,
             )
             hilo.start()
+
+            # Se recuerda el hilo para esperar a que termine si se
+            # cierra la aplicación mientras el correo se envía.
+            self._hilos_correo = [
+                h for h in getattr(self, "_hilos_correo", [])
+                if h.is_alive()
+            ]
+            self._hilos_correo.append(hilo)
 
         except Exception as error:
             QMessageBox.warning(
@@ -2456,6 +3364,10 @@ class VentanaPrincipal(QMainWindow):
 
         # Que el historial de la pantalla Correo muestre el resultado.
         self.pagina_correo.cargar_historial()
+
+        # El correo ya terminó: si la reserva quedó saldada en un evento
+        # cerrado, ahora sí puede pasar al historial sin riesgo.
+        self.archivar_saldadas_y_refrescar()
 
         if estado in ("enviado", "omitido"):
             self.statusBar().showMessage(texto, 15000)
@@ -2551,10 +3463,19 @@ class VentanaPrincipal(QMainWindow):
 if __name__ == "__main__":
     inicializar_base_datos()
     inicializar_tablas_correos()
+    asegurar_plantilla_anticipada()
+    asegurar_plantilla_abono()
     recuperar_envios_correo_interrumpidos()
     archivar_eventos_vencidos()
+    archivar_anticipadas_saldadas()
 
     app = QApplication(sys.argv)
+
+    # Ventanita con el texto completo en las celdas que lo tienen
+    # cortado (sirve para todas las tablas de la aplicación).
+    aviso_texto_cortado = AvisoTextoCortado(app)
+    app.installEventFilter(aviso_texto_cortado)
+
     ventana = VentanaPrincipal()
     ventana.show()
 

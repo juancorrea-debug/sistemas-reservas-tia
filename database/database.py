@@ -21,7 +21,7 @@ def _carpeta_datos():
 
     - Programando (python main.py): la carpeta database del proyecto.
     - Programa empaquetado (.exe): una carpeta propia del usuario de
-      Windows, para que los datos no se pierdan al actualizar el programa.
+        Windows, para que los datos no se pierdan al actualizar el programa.
     """
     if getattr(sys, "frozen", False):
         base = os.environ.get("LOCALAPPDATA") or str(Path.home())
@@ -47,6 +47,33 @@ def conectar():
 # --------------------------------------------------
 # CREAR LAS TABLAS
 # --------------------------------------------------
+
+
+def _respaldar_base_antes_de_migrar(motivo):
+    """
+    Copia reservas.db a database\\respaldos antes de agregar una
+    columna nueva. Usa la función de respaldo de SQLite, que genera
+    una copia consistente. Solo se llama si la base ya tiene reservas.
+    """
+
+    from datetime import datetime as _datetime
+
+    carpeta = DATABASE_DIR / "respaldos"
+    carpeta.mkdir(parents=True, exist_ok=True)
+
+    marca = _datetime.now().strftime("%Y%m%d_%H%M%S")
+    destino = carpeta / f"reservas_{marca}_{motivo}.db"
+
+    origen = sqlite3.connect(DATABASE_FILE)
+    copia = sqlite3.connect(destino)
+
+    try:
+        origen.backup(copia)
+    finally:
+        copia.close()
+        origen.close()
+
+    return destino
 
 
 def inicializar_base_datos():
@@ -97,6 +124,7 @@ def inicializar_base_datos():
                 codigo_reserva TEXT UNIQUE,
                 creado_en TEXT DEFAULT CURRENT_TIMESTAMP,
                 asistentes INTEGER NOT NULL DEFAULT 1,
+                ingreso_verificado INTEGER NOT NULL DEFAULT 0,
 
                 FOREIGN KEY (cliente_id)
                     REFERENCES clientes(id),
@@ -205,6 +233,32 @@ def inicializar_base_datos():
             SET asistentes = 1
             WHERE asistentes IS NULL OR asistentes < 1
         """)
+
+        if "ingreso_verificado" not in columnas_reservas:
+            conexion.execute("""
+                ALTER TABLE reservas
+                ADD COLUMN ingreso_verificado INTEGER NOT NULL DEFAULT 0
+            """)
+
+        # 1 = la reserva se confirmó con "confirmación anticipada"
+        # (confirmada aunque todavía deba saldo). 0 = normal.
+        if "confirmacion_anticipada" not in columnas_reservas:
+            # Guardar lo anterior y hacer un respaldo ANTES de
+            # cambiar la estructura (solo si ya hay reservas).
+            conexion.commit()
+
+            hay_reservas = conexion.execute(
+                "SELECT COUNT(*) FROM reservas"
+            ).fetchone()[0]
+
+            if hay_reservas:
+                _respaldar_base_antes_de_migrar("antes_anticipada")
+
+            conexion.execute("""
+                ALTER TABLE reservas
+                ADD COLUMN confirmacion_anticipada INTEGER NOT NULL
+                DEFAULT 0
+            """)
 
         conexion.commit()
         print("Base de datos inicializada correctamente.")
@@ -1056,13 +1110,19 @@ def actualizar_estado_reserva(reserva_id, nuevo_estado):
     conexion = conectar()
 
     try:
+        # La marca de confirmación anticipada solo tiene sentido
+        # mientras la reserva sigue confirmada.
         resultado = conexion.execute(
             """
             UPDATE reservas
-            SET estado = ?
+            SET estado = ?,
+                confirmacion_anticipada = CASE
+                    WHEN ? = 'confirmada' THEN confirmacion_anticipada
+                    ELSE 0
+                END
             WHERE id = ?
             """,
-            (nuevo_estado, reserva_id),
+            (nuevo_estado, nuevo_estado, reserva_id),
         )
 
         if resultado.rowcount == 0:
@@ -1073,6 +1133,108 @@ def actualizar_estado_reserva(reserva_id, nuevo_estado):
     finally:
         conexion.close()
         
+# --------------------------------------------------
+# CONFIRMACIÓN ANTICIPADA
+# --------------------------------------------------
+
+
+def confirmar_reserva_anticipada(reserva_id):
+    """
+    Confirma una reserva PENDIENTE aunque todavía tenga saldo por
+    pagar ("confirmación anticipada") y deja la marca en la base.
+
+    - Solo funciona con reservas pendientes.
+    - Si la reserva ya no debe nada, se confirma normal (sin marca).
+    - Devuelve el saldo que queda por pagar (0 si no debe nada).
+    """
+
+    conexion = conectar()
+
+    try:
+        fila = conexion.execute(
+            """
+            SELECT monto_total, estado
+            FROM reservas
+            WHERE id = ?
+            """,
+            (reserva_id,),
+        ).fetchone()
+
+        if fila is None:
+            raise ValueError("La reserva seleccionada no existe.")
+
+        monto_total, estado = fila
+
+        if estado == "cancelada":
+            raise ValueError(
+                "No se puede confirmar una reserva cancelada."
+            )
+
+        if estado == "confirmada":
+            raise ValueError("Esta reserva ya está confirmada.")
+
+        total_pagado = conexion.execute(
+            """
+            SELECT COALESCE(SUM(monto), 0)
+            FROM pagos
+            WHERE reserva_id = ?
+            """,
+            (reserva_id,),
+        ).fetchone()[0]
+
+        saldo = max(monto_total - total_pagado, 0)
+        anticipada = 1 if saldo > 0 else 0
+
+        resultado = conexion.execute(
+            """
+            UPDATE reservas
+            SET estado = 'confirmada',
+                confirmacion_anticipada = ?
+            WHERE id = ?
+              AND estado = 'pendiente'
+            """,
+            (anticipada, reserva_id),
+        )
+
+        if resultado.rowcount == 0:
+            raise ValueError(
+                "La reserva cambió de estado. Actualiza la lista e "
+                "inténtalo de nuevo."
+            )
+
+        conexion.commit()
+
+        return saldo
+
+    except Exception:
+        conexion.rollback()
+        raise
+
+    finally:
+        conexion.close()
+
+
+def listar_ids_reservas_anticipadas():
+    """Devuelve el conjunto de IDs de reservas con la marca anticipada."""
+
+    conexion = conectar()
+
+    try:
+        filas = conexion.execute(
+            """
+            SELECT id
+            FROM reservas
+            WHERE confirmacion_anticipada = 1
+              AND estado = 'confirmada'
+            """
+        ).fetchall()
+
+        return {fila[0] for fila in filas}
+
+    finally:
+        conexion.close()
+
+
 # --------------------------------------------------
 # MEJORAS: RESUMEN POR ESPACIO
 # --------------------------------------------------
@@ -1629,6 +1791,62 @@ def listar_historial_eventos(espacio_nombre=None):
         conexion.close()
 
 
+def listar_deudas_eventos_cerrados(espacio_nombre=None):
+    """
+    Devuelve las reservas que siguen activas en eventos ya cerrados
+    (espacio inactivo) y todavia tienen saldo por pagar.
+
+    Devuelve:
+    ID, codigo, cliente, telefono, correo, espacio, fecha, total,
+    pagado, saldo, estado, confirmacion anticipada e ID del cliente.
+    """
+
+    conexion = conectar()
+
+    try:
+        consulta = """
+            SELECT
+                r.id,
+                r.codigo_reserva,
+                c.nombre,
+                c.telefono,
+                c.correo,
+                e.nombre,
+                r.fecha_evento,
+                r.monto_total,
+                COALESCE(SUM(p.monto), 0) AS total_pagado,
+                r.monto_total - COALESCE(SUM(p.monto), 0) AS saldo,
+                r.estado,
+                r.confirmacion_anticipada,
+                c.id
+            FROM reservas r
+            INNER JOIN clientes c ON c.id = r.cliente_id
+            INNER JOIN espacios e ON e.id = r.espacio_id
+            LEFT JOIN pagos p ON p.reserva_id = r.id
+            WHERE e.activo = 0
+              AND COALESCE(r.estado, '') != 'cancelada'
+        """
+
+        parametros = ()
+
+        if espacio_nombre:
+            consulta += " AND e.nombre = ?"
+            parametros = (espacio_nombre,)
+
+        consulta += """
+            GROUP BY r.id
+            HAVING r.monto_total - COALESCE(SUM(p.monto), 0) > 0
+            ORDER BY r.fecha_evento, r.id
+        """
+
+        cursor = conexion.execute(consulta, parametros)
+
+        return cursor.fetchall()
+
+    finally:
+        conexion.close()
+
+
 def listar_espacios_historial():
     """Devuelve los nombres de espacios presentes en el historial."""
 
@@ -1737,6 +1955,59 @@ def buscar_cliente_por_datos_historicos(nombre, telefono, correo):
     return None
 
 
+# Reserva "con deuda anticipada": tiene confirmación anticipada, está
+# confirmada y todavía le falta pagar. Estas reservas NO se archivan al
+# cerrar un evento: se quedan hasta que paguen todo.
+# (Se usa dentro de consultas donde reservas tiene el alias "r".)
+FILTRO_NO_DEUDA_ANTICIPADA = """
+    AND NOT (
+        (
+            (r.confirmacion_anticipada = 1 AND r.estado = 'confirmada')
+            OR COALESCE((
+                SELECT SUM(p2.monto)
+                FROM pagos p2
+                WHERE p2.reserva_id = r.id
+            ), 0) > 0
+        )
+        AND COALESCE(r.estado, '') != 'cancelada'
+        AND r.monto_total > COALESCE((
+            SELECT SUM(p.monto)
+            FROM pagos p
+            WHERE p.reserva_id = r.id
+        ), 0)
+    )
+"""
+
+
+def contar_deudores_evento(espacio_id):
+    """
+    Cuenta las reservas con confirmación anticipada de este evento
+    que todavía deben saldo.
+    """
+
+    conexion = conectar()
+
+    try:
+        return conexion.execute(
+            """
+            SELECT COUNT(*)
+            FROM reservas r
+            WHERE r.espacio_id = ?
+              AND r.confirmacion_anticipada = 1
+              AND r.estado = 'confirmada'
+              AND r.monto_total > COALESCE((
+                    SELECT SUM(p.monto)
+                    FROM pagos p
+                    WHERE p.reserva_id = r.id
+              ), 0)
+            """,
+            (espacio_id,),
+        ).fetchone()[0]
+
+    finally:
+        conexion.close()
+
+
 def archivar_eventos_vencidos():
     """
     Archiva automáticamente las reservas de eventos cuya fecha
@@ -1778,6 +2049,7 @@ def archivar_eventos_vencidos():
                 FROM reservas r
                 INNER JOIN clientes c ON c.id = r.cliente_id
                 WHERE r.espacio_id = ?
+                """ + FILTRO_NO_DEUDA_ANTICIPADA + """
                 ORDER BY r.id
                 """,
                 (espacio_id,),
@@ -1931,6 +2203,7 @@ def limpiar_evento_manualmente(espacio_id):
             FROM reservas r
             INNER JOIN clientes c ON c.id = r.cliente_id
             WHERE r.espacio_id = ?
+            """ + FILTRO_NO_DEUDA_ANTICIPADA + """
             ORDER BY r.id
             """,
             (espacio_id,),
@@ -1959,10 +2232,28 @@ def limpiar_evento_manualmente(espacio_id):
         
         cantidad_archivada = 0
 
-        # Si no hay reservas, eliminar el espacio por completo.
-        if not reservas:
+        # Reservas con deuda anticipada: no se archivan.
+        total_reservas = conexion.execute(
+            "SELECT COUNT(*) FROM reservas WHERE espacio_id = ?",
+            (espacio_id,),
+        ).fetchone()[0]
+
+        quedan_con_deuda = total_reservas - len(reservas)
+
+        # Sin reservas de ningún tipo: eliminar el espacio por completo.
+        if total_reservas == 0:
             conexion.execute(
                 "DELETE FROM espacios WHERE id = ?",
+                (espacio_id,),
+            )
+            conexion.commit()
+            return 0
+
+        # Solo hay reservas con deuda: no hay nada que archivar. El
+        # evento se cierra (queda inactivo) pero no se elimina.
+        if not reservas:
+            conexion.execute(
+                "UPDATE espacios SET activo = 0 WHERE id = ?",
                 (espacio_id,),
             )
             conexion.commit()
@@ -2062,11 +2353,19 @@ def limpiar_evento_manualmente(espacio_id):
             cantidad_archivada += 1
 
         # Las reservas y pagos ya están en el historial.
-        # Ahora se elimina el espacio operativo.
-        conexion.execute(
-            "DELETE FROM espacios WHERE id = ?",
-            (espacio_id,),
-        )
+        if quedan_con_deuda:
+            # Quedan reservas con deuda: el evento se cierra pero no
+            # se elimina, porque esas reservas lo necesitan.
+            conexion.execute(
+                "UPDATE espacios SET activo = 0 WHERE id = ?",
+                (espacio_id,),
+            )
+        else:
+            # Ahora se elimina el espacio operativo.
+            conexion.execute(
+                "DELETE FROM espacios WHERE id = ?",
+                (espacio_id,),
+            )
 
         conexion.commit()
         return cantidad_archivada
@@ -2080,6 +2379,246 @@ def limpiar_evento_manualmente(espacio_id):
         conexion.close()
 
 
+
+
+def archivar_anticipadas_saldadas():
+    """
+    Archiva las reservas con confirmación anticipada que quedaron en
+    un evento ya cerrado (espacio inactivo) y que ya pagaron todo.
+
+    Copia los datos y pagos al historial antes de eliminar los
+    registros operativos. Es seguro ejecutarla cada vez que se abre la
+    aplicación. Devuelve la cantidad de reservas archivadas.
+    """
+
+    conexion = conectar()
+
+    try:
+        reservas = conexion.execute(
+            """
+            SELECT
+                r.id,
+                r.codigo_reserva,
+                c.nombre,
+                c.telefono,
+                c.correo,
+                r.fecha_evento,
+                r.asistentes,
+                r.monto_total,
+                r.estado,
+                e.nombre
+            FROM reservas r
+            INNER JOIN clientes c ON c.id = r.cliente_id
+            INNER JOIN espacios e ON e.id = r.espacio_id
+            WHERE e.activo = 0
+              AND r.estado = 'confirmada'
+              AND r.monto_total <= COALESCE((
+                    SELECT SUM(p.monto)
+                    FROM pagos p
+                    WHERE p.reserva_id = r.id
+              ), 0)
+            ORDER BY r.id
+            """
+        ).fetchall()
+
+        cantidad_archivada = 0
+
+        for reserva in reservas:
+            (
+                reserva_id,
+                codigo,
+                cliente_nombre,
+                cliente_telefono,
+                cliente_correo,
+                fecha_evento,
+                asistentes,
+                monto_total,
+                estado,
+                espacio_nombre,
+            ) = reserva
+
+            # Nunca duplicar una reserva que ya está en el historial.
+            existente = conexion.execute(
+                """
+                SELECT id
+                FROM historial_eventos
+                WHERE codigo_reserva = ?
+                LIMIT 1
+                """,
+                (codigo,),
+            ).fetchone()
+
+            if existente is not None:
+                continue
+
+            pagos = conexion.execute(
+                """
+                SELECT id, monto, metodo, fecha_pago
+                FROM pagos
+                WHERE reserva_id = ?
+                ORDER BY fecha_pago, id
+                """,
+                (reserva_id,),
+            ).fetchall()
+
+            total_pagado = sum(pago[1] for pago in pagos)
+
+            cursor = conexion.execute(
+                """
+                INSERT INTO historial_eventos (
+                    codigo_reserva,
+                    cliente_nombre,
+                    cliente_telefono,
+                    cliente_correo,
+                    espacio_nombre,
+                    fecha_evento,
+                    asistentes,
+                    monto_total,
+                    total_pagado,
+                    estado_original,
+                    motivo
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    codigo,
+                    cliente_nombre,
+                    cliente_telefono,
+                    cliente_correo,
+                    espacio_nombre,
+                    fecha_evento,
+                    asistentes or 0,
+                    monto_total,
+                    total_pagado,
+                    estado,
+                    "Confirmación anticipada pagada después del cierre "
+                    "del evento",
+                ),
+            )
+
+            historial_evento_id = cursor.lastrowid
+
+            for pago_id, monto, metodo, fecha_pago in pagos:
+                conexion.execute(
+                    """
+                    INSERT INTO historial_pagos (
+                        historial_evento_id,
+                        pago_original_id,
+                        monto,
+                        metodo,
+                        fecha_pago
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        historial_evento_id,
+                        pago_id,
+                        monto,
+                        metodo,
+                        fecha_pago,
+                    ),
+                )
+
+            conexion.execute(
+                "DELETE FROM pagos WHERE reserva_id = ?",
+                (reserva_id,),
+            )
+
+            conexion.execute(
+                "DELETE FROM reservas WHERE id = ?",
+                (reserva_id,),
+            )
+
+            cantidad_archivada += 1
+
+        conexion.commit()
+        return cantidad_archivada
+
+    except Exception:
+        conexion.rollback()
+        raise
+
+    finally:
+        conexion.close()
+
+
+# --------------------------------------------------
+# VERIFICAR RESERVAS EL DÍA DEL EVENTO
+# --------------------------------------------------
+
+def listar_reservas_para_verificar(espacio_id=None):
+    """
+    Lista las reservas con el código completo y los datos del titular,
+    para verificarlas el día del evento. Si se indica espacio_id, solo
+    trae las de ese espacio. Ordenadas por nombre del cliente.
+
+    Cada fila: id, código, cliente, correo, espacio, asistentes,
+    total, pagado, estado, ingreso_verificado (0 o 1).
+    """
+
+    conexion = conectar()
+
+    try:
+        consulta = """
+            SELECT
+                r.id,
+                r.codigo_reserva,
+                c.nombre,
+                c.correo,
+                e.nombre,
+                r.asistentes,
+                r.monto_total,
+                COALESCE((
+                    SELECT SUM(p.monto)
+                    FROM pagos p
+                    WHERE p.reserva_id = r.id
+                ), 0) AS total_pagado,
+                r.estado,
+                r.ingreso_verificado
+            FROM reservas r
+            INNER JOIN clientes c ON c.id = r.cliente_id
+            INNER JOIN espacios e ON e.id = r.espacio_id
+        """
+
+        parametros = []
+
+        if espacio_id is not None:
+            consulta += " WHERE r.espacio_id = ?"
+            parametros.append(espacio_id)
+
+        consulta += " ORDER BY c.nombre COLLATE NOCASE, r.id"
+
+        return conexion.execute(consulta, parametros).fetchall()
+
+    finally:
+        conexion.close()
+
+
+def marcar_ingreso_reserva(reserva_id, ingreso):
+    """
+    Marca (True) o desmarca (False) que la reserva ya fue comprobada
+    y sus personas están dentro del evento.
+    """
+
+    conexion = conectar()
+
+    try:
+        conexion.execute(
+            """
+            UPDATE reservas
+            SET ingreso_verificado = ?
+            WHERE id = ?
+            """,
+            (1 if ingreso else 0, reserva_id),
+        )
+        conexion.commit()
+
+    except Exception:
+        conexion.rollback()
+        raise
+
+    finally:
+        conexion.close()
 
 
 if __name__ == "__main__":

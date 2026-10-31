@@ -176,3 +176,182 @@ def inicializar_tablas_correos():
         conexion.close()
 
     return ruta_respaldo
+
+
+# --------------------------------------------------
+# PLANTILLA DE LA CONFIRMACIÓN ANTICIPADA
+# --------------------------------------------------
+
+TIPO_ANTICIPADA = "confirmacion_anticipada"
+
+PLANTILLA_ANTICIPADA_INICIAL = {
+    "asunto": "Reserva confirmada {codigo_reserva}",
+    "mensaje": (
+        "Hola {nombre_cliente},\n\n"
+        "Tu reserva quedó confirmada con confirmación anticipada. "
+        "Todavía queda un saldo pendiente por pagar.\n\n"
+        "Código de reserva: {codigo_reserva}\n"
+        "Espacio: {espacio}\n"
+        "Fecha del evento: {fecha_evento}\n"
+        "Monto total: {monto_total}\n"
+        "Total pagado: {total_pagado}\n"
+        "Saldo pendiente: {saldo}"
+    ),
+    "despedida": (
+        "Si tienes dudas sobre el pago del saldo pendiente, "
+        "escríbenos. ¡Gracias por confiar en nosotros!"
+    ),
+    "firma": "Equipo de reservas",
+}
+
+
+def asegurar_plantilla_anticipada():
+    """
+    Crea la plantilla del correo de confirmación anticipada si
+    todavía no existe.
+
+    - Si ya existe, no hace nada.
+    - Si falta y la base ya tiene reservas, primero hace un respaldo.
+    - Es seguro ejecutarla cada vez que se abre la aplicación.
+    - Nunca modifica una plantilla existente.
+    """
+
+    conexion = conectar()
+
+    try:
+        existe = conexion.execute(
+            "SELECT 1 FROM plantillas_correo WHERE tipo = ?",
+            (TIPO_ANTICIPADA,),
+        ).fetchone()
+
+        hay_reservas = conexion.execute(
+            "SELECT COUNT(*) FROM reservas"
+        ).fetchone()[0]
+
+    finally:
+        conexion.close()
+
+    if existe:
+        return None
+
+    ruta_respaldo = None
+
+    if hay_reservas:
+        ruta_respaldo = crear_respaldo("antes_plantilla_anticipada")
+
+    conexion = conectar()
+
+    try:
+        conexion.execute(
+            """
+            INSERT OR IGNORE INTO plantillas_correo
+                (tipo, asunto, mensaje, despedida, firma)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                TIPO_ANTICIPADA,
+                PLANTILLA_ANTICIPADA_INICIAL["asunto"],
+                PLANTILLA_ANTICIPADA_INICIAL["mensaje"],
+                PLANTILLA_ANTICIPADA_INICIAL["despedida"],
+                PLANTILLA_ANTICIPADA_INICIAL["firma"],
+            ),
+        )
+        conexion.commit()
+
+    except Exception:
+        conexion.rollback()
+        raise
+
+    finally:
+        conexion.close()
+
+    return ruta_respaldo
+
+
+# --------------------------------------------------
+# PLANTILLA DEL CORREO DE ABONO (50 %)
+# --------------------------------------------------
+
+TIPO_ABONO = "abono_reserva"
+
+PLANTILLA_ABONO_INICIAL = {
+    "asunto": "Recibimos tu abono: tu reserva está tomada",
+    "mensaje": (
+        "Hola {nombre_cliente},\n\n"
+        "Recibimos tu abono y tu reserva ya está tomada. Todavía no "
+        "te enviamos el código de reserva: lo recibirás cuando "
+        "completes el pago total.\n\n"
+        "Espacio: {espacio}\n"
+        "Fecha del evento: {fecha_evento}\n"
+        "Monto total: {monto_total}\n"
+        "Total pagado: {total_pagado}\n"
+        "Saldo pendiente: {saldo}"
+    ),
+    "despedida": (
+        "Si tienes dudas sobre el pago del saldo, escríbenos. "
+        "¡Gracias por confiar en nosotros!"
+    ),
+    "firma": "Equipo de reservas",
+}
+
+
+def asegurar_plantilla_abono():
+    """
+    Crea la plantilla del correo de abono si todavía no existe.
+
+    - Si ya existe, no hace nada.
+    - Si falta y la base ya tiene reservas, primero hace un respaldo.
+    - Es seguro ejecutarla cada vez que se abre la aplicación.
+    - Nunca modifica una plantilla existente.
+    """
+
+    conexion = conectar()
+
+    try:
+        existe = conexion.execute(
+            "SELECT 1 FROM plantillas_correo WHERE tipo = ?",
+            (TIPO_ABONO,),
+        ).fetchone()
+
+        hay_reservas = conexion.execute(
+            "SELECT COUNT(*) FROM reservas"
+        ).fetchone()[0]
+
+    finally:
+        conexion.close()
+
+    if existe:
+        return None
+
+    ruta_respaldo = None
+
+    if hay_reservas:
+        ruta_respaldo = crear_respaldo("antes_plantilla_abono")
+
+    conexion = conectar()
+
+    try:
+        conexion.execute(
+            """
+            INSERT OR IGNORE INTO plantillas_correo
+                (tipo, asunto, mensaje, despedida, firma)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                TIPO_ABONO,
+                PLANTILLA_ABONO_INICIAL["asunto"],
+                PLANTILLA_ABONO_INICIAL["mensaje"],
+                PLANTILLA_ABONO_INICIAL["despedida"],
+                PLANTILLA_ABONO_INICIAL["firma"],
+            ),
+        )
+        conexion.commit()
+
+    except Exception:
+        conexion.rollback()
+        raise
+
+    finally:
+        conexion.close()
+
+    return ruta_respaldo
