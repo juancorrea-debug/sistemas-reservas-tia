@@ -82,6 +82,7 @@ from database.correos_config import correo_valido
 from database.correos_db import (
     asegurar_plantilla_abono,
     asegurar_plantilla_anticipada,
+    asegurar_plantillas_recordatorios,
     inicializar_tablas_correos,
 )
 from database.correos_dominio import corregir_correo, revisar_correo
@@ -3281,7 +3282,12 @@ class VentanaPrincipal(QMainWindow):
         segundos_maximos = 30
 
         hilos = [
-            h for h in getattr(self, "_hilos_correo", [])
+            h for h in (
+                list(getattr(self, "_hilos_correo", []))
+                + list(
+                    getattr(self.pagina_correo, "_hilos_envio", [])
+                )
+            )
             if h.is_alive()
         ]
 
@@ -3465,6 +3471,7 @@ if __name__ == "__main__":
     inicializar_tablas_correos()
     asegurar_plantilla_anticipada()
     asegurar_plantilla_abono()
+    asegurar_plantillas_recordatorios()
     recuperar_envios_correo_interrumpidos()
     archivar_eventos_vencidos()
     archivar_anticipadas_saldadas()

@@ -45,6 +45,8 @@ from database.correos import (
     TIPO_ABONO,
     TIPO_ANTICIPADA,
     TIPO_CONFIRMACION,
+    TIPO_RECORDATORIO_EVENTO,
+    TIPO_RECORDATORIO_PAGO,
     VARIABLES_EJEMPLO,
     VARIABLES_VALIDAS,
     plantilla_original,
@@ -53,6 +55,11 @@ from database.correos import (
     enviar_correo_confirmacion_automatico,
     enviar_correo_prueba,
     listar_envios_correo,
+    ETIQUETAS_TIPO_ENVIO,
+    calcular_recordatorios,
+    enviar_recordatorios_ahora,
+    formatear_fecha,
+    remitente_listo,
     recuperar_envios_correo_interrumpidos,
     guardar_plantilla,
     obtener_plantilla,
@@ -74,6 +81,7 @@ class _Senales(QObject):
 
     resultado = Signal(bool, str)
     reintento = Signal(str, str)
+    recordatorios = Signal(object)
 
 
 class PaginaCorreo(QWidget):
@@ -83,6 +91,11 @@ class PaginaCorreo(QWidget):
 
         self._enviando = False
         self._reintentando = False
+        self._enviando_recordatorios = False
+
+        # Hilos de envío de recordatorios: la ventana principal espera
+        # a que terminen si se intenta cerrar la aplicación.
+        self._hilos_envio = []
 
         # Mensaje que se está editando en la pestaña "Mensaje".
         self._tipo_actual = TIPO_CONFIRMACION
@@ -92,6 +105,9 @@ class PaginaCorreo(QWidget):
         self._senales = _Senales()
         self._senales.resultado.connect(self._al_terminar_prueba)
         self._senales.reintento.connect(self._al_terminar_reintento)
+        self._senales.recordatorios.connect(
+            self._al_terminar_recordatorios
+        )
 
         layout = QVBoxLayout(self)
 
@@ -103,9 +119,17 @@ class PaginaCorreo(QWidget):
         self.pestanas.addTab(self._crear_pestana_remitente(), "Remitente")
         self.pestanas.addTab(self._crear_pestana_mensaje(), "Mensaje")
         self.pestanas.addTab(
+            self._crear_pestana_recordatorios(), "Recordatorios"
+        )
+        self.pestanas.addTab(
             self._crear_pestana_historial(), "Historial"
         )
         layout.addWidget(self.pestanas)
+
+        # La lista de recordatorios se actualiza al abrir su pestaña.
+        self.pestanas.currentChanged.connect(
+            lambda _indice: self.cargar_recordatorios()
+        )
 
         self.cargar_datos()
 
@@ -446,6 +470,12 @@ class PaginaCorreo(QWidget):
         self.combo_tipo_mensaje.addItem(
             "Abono del 50 % (sin código)", TIPO_ABONO
         )
+        self.combo_tipo_mensaje.addItem(
+            "Recordatorio: el evento es mañana", TIPO_RECORDATORIO_EVENTO
+        )
+        self.combo_tipo_mensaje.addItem(
+            "Recordatorio: saldo pendiente", TIPO_RECORDATORIO_PAGO
+        )
         self.combo_tipo_mensaje.currentIndexChanged.connect(
             self._al_cambiar_tipo_mensaje
         )
@@ -556,6 +586,25 @@ class PaginaCorreo(QWidget):
                 "envía cuando completa el pago. Las variables "
                 "entre llaves, como {nombre_cliente}, se "
                 "reemplazan por los datos reales de la reserva."
+            )
+        elif self._tipo_actual == TIPO_RECORDATORIO_EVENTO:
+            texto = (
+                "Este es el correo que recibe el cliente un día antes "
+                "de su evento, para recordarle que es mañana. Se envía "
+                "una sola vez a las reservas confirmadas. Las variables "
+                "entre llaves, como {nombre_cliente}, se reemplazan "
+                "por los datos reales de la reserva."
+            )
+        elif self._tipo_actual == TIPO_RECORDATORIO_PAGO:
+            texto = (
+                "Este es el correo que recibe el cliente un día antes "
+                "de su evento si todavía le falta pagar parte del "
+                "total. Se envía una sola vez y NO se envía a las "
+                "reservas con confirmación anticipada. No lleva el "
+                "código de reserva: el código se envía cuando "
+                "completa el pago. Las variables entre llaves, como "
+                "{nombre_cliente}, se reemplazan por los datos reales "
+                "de la reserva."
             )
         elif self._tipo_actual == TIPO_ANTICIPADA:
             texto = (
@@ -732,6 +781,334 @@ class PaginaCorreo(QWidget):
         self._poner_en_editor(plantilla)
 
     # --------------------------------------------------
+    # PESTAÑA: RECORDATORIOS (un día antes del evento)
+    # --------------------------------------------------
+
+    def _crear_pestana_recordatorios(self):
+        pagina = QWidget()
+        layout = QVBoxLayout(pagina)
+
+        ayuda = QLabel(
+            "Un día antes del evento, pulsa «Enviar recordatorios» para "
+            "avisar a los clientes. A quienes ya pagaron todo (o tienen "
+            "confirmación anticipada) se les recuerda que el evento es "
+            "mañana. A quienes todavía les falta pagar se les recuerda "
+            "su saldo pendiente y que recibirán su código de reserva "
+            "al completar el pago. No se envía nada solo: solo sale lo "
+            "que tú confirmas."
+        )
+        ayuda.setWordWrap(True)
+        layout.addWidget(ayuda)
+
+        self.etiqueta_fecha_recordatorios = QLabel("")
+        layout.addWidget(self.etiqueta_fecha_recordatorios)
+
+        encabezados = [
+            "Recordatorio", "Reserva", "Cliente", "Correo del cliente",
+            "Saldo", "¿Se envía?", "Detalle",
+        ]
+
+        self.tabla_recordatorios = QTableWidget()
+        self.tabla_recordatorios.setColumnCount(len(encabezados))
+        self.tabla_recordatorios.setHorizontalHeaderLabels(encabezados)
+        self.tabla_recordatorios.setEditTriggers(
+            QTableWidget.EditTrigger.NoEditTriggers
+        )
+        self.tabla_recordatorios.setSelectionBehavior(
+            QTableWidget.SelectionBehavior.SelectRows
+        )
+        self.tabla_recordatorios.setAlternatingRowColors(True)
+
+        cabecera = self.tabla_recordatorios.horizontalHeader()
+        cabecera.setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents
+        )
+        cabecera.setSectionResizeMode(
+            len(encabezados) - 1, QHeaderView.ResizeMode.Stretch
+        )
+        layout.addWidget(self.tabla_recordatorios)
+
+        self.etiqueta_resumen_recordatorios = QLabel("")
+        self.etiqueta_resumen_recordatorios.setWordWrap(True)
+        layout.addWidget(self.etiqueta_resumen_recordatorios)
+
+        fila_botones = QHBoxLayout()
+
+        self.boton_actualizar_recordatorios = QPushButton(
+            "Actualizar lista"
+        )
+        self.boton_actualizar_recordatorios.setMinimumHeight(40)
+        self.boton_actualizar_recordatorios.clicked.connect(
+            self.cargar_recordatorios
+        )
+        fila_botones.addWidget(self.boton_actualizar_recordatorios)
+
+        self.boton_enviar_recordatorios = QPushButton(
+            "Enviar recordatorios"
+        )
+        self.boton_enviar_recordatorios.setMinimumHeight(40)
+        self.boton_enviar_recordatorios.setEnabled(False)
+        self.boton_enviar_recordatorios.clicked.connect(
+            self.enviar_recordatorios
+        )
+        fila_botones.addWidget(self.boton_enviar_recordatorios)
+
+        layout.addLayout(fila_botones)
+
+        self.cargar_recordatorios()
+        return pagina
+
+    @staticmethod
+    def _contar_recordatorios(calculo):
+        """Cuántos correos se enviarían: (evento, pago)."""
+
+        en_evento = sum(
+            1 for e in calculo["evento"] if e["accion"] == "enviar"
+        )
+        en_pago = sum(
+            1 for e in calculo["pago"] if e["accion"] == "enviar"
+        )
+
+        return en_evento, en_pago
+
+    def cargar_recordatorios(self, *_):
+        """Muestra a quién le tocaría cada recordatorio (no envía)."""
+
+        try:
+            calculo = calcular_recordatorios(reintentar_fallidos=True)
+
+        except Exception as error:
+            self.etiqueta_fecha_recordatorios.setText(
+                f"No se pudo revisar la lista: {error}"
+            )
+            self.boton_enviar_recordatorios.setEnabled(False)
+            return
+
+        self.etiqueta_fecha_recordatorios.setText(
+            "Eventos de mañana: "
+            f"{formatear_fecha(calculo['fecha_evento'])}"
+        )
+
+        filas = (
+            calculo["evento"]
+            + calculo["pago"]
+            + calculo["sin_recordatorio"]
+        )
+
+        self.tabla_recordatorios.setRowCount(len(filas))
+
+        for numero, e in enumerate(filas):
+            if e["tipo"]:
+                tipo_texto = ETIQUETAS_TIPO_ENVIO.get(e["tipo"], e["tipo"])
+            else:
+                tipo_texto = "Ninguno"
+
+            valores = [
+                tipo_texto,
+                e["codigo"],
+                e["cliente"],
+                e["correo"] or "Sin correo",
+                f"{e['saldo']:,.0f}".replace(",", "."),
+                "Sí" if e["accion"] == "enviar" else "No",
+                e["motivo"],
+            ]
+
+            for columna, valor in enumerate(valores):
+                item = QTableWidgetItem(str(valor))
+                item.setToolTip(str(valor))
+                self.tabla_recordatorios.setItem(numero, columna, item)
+
+        en_evento, en_pago = self._contar_recordatorios(calculo)
+        total = en_evento + en_pago
+        no_se_envian = len(filas) - total
+
+        if total:
+            self.etiqueta_resumen_recordatorios.setText(
+                f"Se enviarán {total} correo(s): {en_evento} de «tu "
+                f"evento es mañana» y {en_pago} de saldo pendiente. "
+                f"No se enviarán {no_se_envian} (ver «Detalle»)."
+            )
+        elif filas:
+            self.etiqueta_resumen_recordatorios.setText(
+                "No hay recordatorios por enviar (ver «Detalle» de "
+                "cada reserva)."
+            )
+        else:
+            self.etiqueta_resumen_recordatorios.setText(
+                "No hay eventos para mañana."
+            )
+
+        self.boton_enviar_recordatorios.setText(
+            f"Enviar recordatorios ({total})"
+            if total else "Enviar recordatorios"
+        )
+        self.boton_enviar_recordatorios.setEnabled(
+            total > 0 and not self._enviando_recordatorios
+        )
+
+    def enviar_recordatorios(self):
+        """Pide confirmación y envía los recordatorios en un hilo."""
+
+        if self._enviando_recordatorios:
+            return
+
+        try:
+            calculo = calcular_recordatorios(reintentar_fallidos=True)
+
+        except Exception as error:
+            QMessageBox.warning(
+                self,
+                "Recordatorios",
+                f"No se pudo revisar la lista: {error}",
+            )
+            return
+
+        en_evento, en_pago = self._contar_recordatorios(calculo)
+        total = en_evento + en_pago
+
+        if total == 0:
+            QMessageBox.information(
+                self,
+                "Recordatorios",
+                "No hay recordatorios por enviar para los eventos de "
+                "mañana.",
+            )
+            self.cargar_recordatorios()
+            return
+
+        listo, motivo = remitente_listo()
+
+        if not listo:
+            QMessageBox.warning(
+                self,
+                "Recordatorios",
+                f"{motivo}\n\nConfigúralo en la pestaña Remitente.",
+            )
+            return
+
+        respuesta = QMessageBox.question(
+            self,
+            "Enviar recordatorios",
+            f"Se enviarán {total} correo(s) para los eventos del "
+            f"{formatear_fecha(calculo['fecha_evento'])}:\n\n"
+            f"- {en_evento} de «tu evento es mañana»\n"
+            f"- {en_pago} de saldo pendiente\n\n"
+            "¿Enviar ahora?",
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+
+        if respuesta != QMessageBox.StandardButton.Yes:
+            return
+
+        self._enviando_recordatorios = True
+        self.boton_enviar_recordatorios.setEnabled(False)
+        self.boton_enviar_recordatorios.setText("Enviando...")
+
+        try:
+            hilo = threading.Thread(
+                target=self._tarea_recordatorios,
+                args=(calculo["fecha_evento"],),
+                daemon=True,
+            )
+            hilo.start()
+
+            # Se recuerda el hilo para esperar a que termine si se
+            # intenta cerrar la aplicación mientras se envía.
+            self._hilos_envio = [
+                h for h in self._hilos_envio if h.is_alive()
+            ]
+            self._hilos_envio.append(hilo)
+
+        except Exception as error:
+            self._enviando_recordatorios = False
+            self.cargar_recordatorios()
+            QMessageBox.warning(
+                self,
+                "Recordatorios",
+                f"No se pudo iniciar el envío: {error}",
+            )
+
+    def _tarea_recordatorios(self, fecha):
+        """Corre en un hilo aparte (no toca la interfaz directamente)."""
+
+        try:
+            resultado = enviar_recordatorios_ahora(fecha)
+
+        except Exception as error:
+            resultado = {
+                "error": (
+                    "Ocurrió un error inesperado al enviar "
+                    f"({type(error).__name__})."
+                )
+            }
+
+        self._senales.recordatorios.emit(resultado)
+
+    def _al_terminar_recordatorios(self, resultado):
+        """Se ejecuta en la ventana al terminar el envío."""
+
+        self._enviando_recordatorios = False
+
+        self.cargar_historial()
+        self.cargar_recordatorios()
+
+        if resultado.get("error"):
+            QMessageBox.warning(
+                self, "Recordatorios", resultado["error"]
+            )
+            return
+
+        if resultado.get("sin_remitente"):
+            QMessageBox.warning(
+                self,
+                "Recordatorios",
+                f"{resultado['sin_remitente']}\n\n"
+                "No se envió ningún correo.",
+            )
+            return
+
+        enviados = resultado.get("enviados", [])
+        fallidos = resultado.get("fallidos", [])
+
+        if fallidos:
+            lineas = [
+                f"- {f['codigo']} ({f['cliente']}): {f['texto']}"
+                for f in fallidos[:5]
+            ]
+
+            if len(fallidos) > 5:
+                lineas.append(f"... y {len(fallidos) - 5} más.")
+
+            QMessageBox.warning(
+                self,
+                "Recordatorios",
+                f"Se enviaron {len(enviados)} recordatorio(s), pero "
+                "estos no se pudieron enviar:\n\n"
+                + "\n".join(lineas)
+                + "\n\nQuedaron como Fallidos en el Historial. Corrige "
+                "el problema (por ejemplo, el correo del cliente) y "
+                "vuelve a pulsar «Enviar recordatorios»: solo se "
+                "reenviarán los que fallaron o faltan.",
+            )
+
+        elif enviados:
+            QMessageBox.information(
+                self,
+                "Recordatorios",
+                f"Se enviaron {len(enviados)} recordatorio(s).",
+            )
+
+        else:
+            QMessageBox.information(
+                self,
+                "Recordatorios",
+                "No se envió ningún correo: la información de las "
+                "reservas cambió mientras tanto.",
+            )
+
+    # --------------------------------------------------
     # PESTAÑA: HISTORIAL DE ENVÍOS
     # --------------------------------------------------
 
@@ -809,6 +1186,7 @@ class PaginaCorreo(QWidget):
         """Cada vez que se muestra la pantalla, la lista se actualiza."""
         super().showEvent(evento)
         self.cargar_historial()
+        self.cargar_recordatorios()
 
     def cargar_historial(self, *_):
         try:
@@ -848,6 +1226,7 @@ class PaginaCorreo(QWidget):
                     "reserva_id": envio["reserva_id"],
                     "codigo_reserva": envio["codigo_reserva"],
                     "estado": envio["estado"],
+                    "tipo": envio["tipo"],
                 },
             )
 
@@ -906,6 +1285,20 @@ class PaginaCorreo(QWidget):
                 "Reintentar envío",
                 "Esta reserva ya no existe, así que no se puede "
                 "reintentar.",
+            )
+            return
+
+        if envio.get("tipo") in (
+            TIPO_RECORDATORIO_EVENTO,
+            TIPO_RECORDATORIO_PAGO,
+        ):
+            QMessageBox.information(
+                self,
+                "Reintentar envío",
+                "Los recordatorios se reintentan desde la pestaña "
+                "Recordatorios: corrige el problema y pulsa «Enviar "
+                "recordatorios» otra vez (solo se reenviarán los que "
+                "fallaron o faltan).",
             )
             return
 

@@ -11,7 +11,7 @@ import smtplib
 import socket
 import sqlite3
 import ssl
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formataddr
 
@@ -19,8 +19,12 @@ from database.correos_dominio import revisar_correo
 from database.correos_db import (
     PLANTILLA_ABONO_INICIAL,
     PLANTILLA_ANTICIPADA_INICIAL,
+    PLANTILLA_RECORDATORIO_EVENTO_INICIAL,
+    PLANTILLA_RECORDATORIO_PAGO_INICIAL,
     TIPO_ABONO,
     TIPO_ANTICIPADA,
+    TIPO_RECORDATORIO_EVENTO,
+    TIPO_RECORDATORIO_PAGO,
 )
 from database.database import conectar
 from database.correos_config import (
@@ -82,8 +86,38 @@ VARIABLES_EJEMPLO_ABONO = {
 }
 
 
+# Ejemplo para el recordatorio del evento (reserva ya pagada).
+VARIABLES_EJEMPLO_RECORDATORIO_EVENTO = {
+    "nombre_cliente": "María Pérez",
+    "codigo_reserva": "RES-20261231-ABC123",
+    "fecha_evento": "31/12/2026",
+    "espacio": "Salón Principal",
+    "monto_total": "$150.000",
+    "total_pagado": "$150.000",
+    "saldo": "$0",
+}
+
+
+# Ejemplo para el recordatorio de pago pendiente: queda saldo.
+VARIABLES_EJEMPLO_RECORDATORIO_PAGO = {
+    "nombre_cliente": "María Pérez",
+    "codigo_reserva": "RES-20261231-ABC123",
+    "fecha_evento": "31/12/2026",
+    "espacio": "Salón Principal",
+    "monto_total": "$150.000",
+    "total_pagado": "$75.000",
+    "saldo": "$75.000",
+}
+
+
 def variables_ejemplo(tipo=TIPO_CONFIRMACION):
     """Datos inventados para la vista previa del mensaje de ese tipo."""
+
+    if tipo == TIPO_RECORDATORIO_EVENTO:
+        return dict(VARIABLES_EJEMPLO_RECORDATORIO_EVENTO)
+
+    if tipo == TIPO_RECORDATORIO_PAGO:
+        return dict(VARIABLES_EJEMPLO_RECORDATORIO_PAGO)
 
     if tipo == TIPO_ABONO:
         return dict(VARIABLES_EJEMPLO_ABONO)
@@ -245,6 +279,12 @@ PLANTILLA_ORIGINAL = {
 
 def plantilla_original(tipo=TIPO_CONFIRMACION):
     """Texto con el que se crea el mensaje de ese tipo (restaurar)."""
+
+    if tipo == TIPO_RECORDATORIO_EVENTO:
+        return dict(PLANTILLA_RECORDATORIO_EVENTO_INICIAL)
+
+    if tipo == TIPO_RECORDATORIO_PAGO:
+        return dict(PLANTILLA_RECORDATORIO_PAGO_INICIAL)
 
     if tipo == TIPO_ABONO:
         return dict(PLANTILLA_ABONO_INICIAL)
@@ -972,6 +1012,8 @@ ETIQUETAS_TIPO_ENVIO = {
     TIPO_CONFIRMACION: "Pago completo (con código)",
     TIPO_ANTICIPADA: "Confirmación anticipada (con código)",
     TIPO_ABONO: "Abono (sin código)",
+    TIPO_RECORDATORIO_EVENTO: "Recordatorio: el evento es mañana",
+    TIPO_RECORDATORIO_PAGO: "Recordatorio: saldo pendiente",
 }
 
 ETIQUETAS_ESTADO_ENVIO = {
@@ -1084,3 +1126,388 @@ def recuperar_envios_correo_interrumpidos(minutos=5):
     finally:
         if conexion is not None:
             conexion.close()
+
+
+# --------------------------------------------------
+# A QUIÉN LE TOCA CADA RECORDATORIO (solo decide, NO envía)
+# --------------------------------------------------
+
+
+def fecha_de_manana():
+    """La fecha de mañana en el formato de la base: '2026-12-31'."""
+
+    return (datetime.now().date() + timedelta(days=1)).isoformat()
+
+
+def _ultimo_envio_automatico(conexion, codigo, tipo):
+    """Estado del último envío automático de ese tipo, o None."""
+
+    fila = conexion.execute(
+        """
+        SELECT estado
+        FROM envios_correo
+        WHERE codigo_reserva = ?
+          AND tipo = ?
+          AND automatico = 1
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (codigo, tipo),
+    ).fetchone()
+
+    return fila[0] if fila else None
+
+
+def calcular_recordatorios(fecha_evento=None, reintentar_fallidos=False):
+    """
+    Decide a quién le toca cada recordatorio para los eventos de una
+    fecha (por defecto, mañana). SOLO LEE la base: no envía nada.
+
+    Devuelve un diccionario con:
+      - 'fecha_evento': la fecha revisada ('2026-12-31').
+      - 'evento': lista para el recordatorio "tu evento es mañana"
+        (reservas confirmadas: pagaron completo o tienen confirmación
+        anticipada).
+      - 'pago': lista para el recordatorio de saldo pendiente
+        (reservas pendientes que todavía deben y NO son anticipadas).
+      - 'sin_recordatorio': reservas de esa fecha que no reciben ninguno.
+
+    Cada elemento de 'evento' y 'pago' trae los datos de la reserva y:
+      - 'accion': 'enviar' u 'omitir'.
+      - 'motivo': por qué se omite (vacío si se envía).
+    """
+
+    fecha = (fecha_evento or fecha_de_manana()).strip()
+
+    conexion = conectar()
+
+    try:
+        ids = [
+            fila[0]
+            for fila in conexion.execute(
+                """
+                SELECT r.id
+                FROM reservas r
+                JOIN espacios e ON e.id = r.espacio_id
+                WHERE r.fecha_evento = ?
+                  AND r.estado != 'cancelada'
+                  AND e.activo = 1
+                ORDER BY r.id
+                """,
+                (fecha,),
+            ).fetchall()
+        ]
+
+    finally:
+        conexion.close()
+
+    resultado = {
+        "fecha_evento": fecha,
+        "evento": [],
+        "pago": [],
+        "sin_recordatorio": [],
+    }
+
+    for reserva_id in ids:
+        datos = obtener_datos_reserva(reserva_id)
+
+        codigo = datos["codigo_reserva"] or f"ID-{reserva_id}"
+
+        entrada = {
+            "reserva_id": reserva_id,
+            "codigo": codigo,
+            "cliente": datos["cliente_nombre"],
+            "correo": datos["correo_cliente"],
+            "estado": datos["estado"],
+            "anticipada": datos["anticipada"],
+            "monto_total": datos["monto_total"],
+            "total_pagado": datos["total_pagado"],
+            "saldo": datos["saldo"],
+            "tipo": None,
+            "accion": "omitir",
+            "motivo": "",
+        }
+
+        if datos["estado"] == "confirmada" and (
+            datos["saldo"] <= 0 or datos["anticipada"]
+        ):
+            grupo = "evento"
+            entrada["tipo"] = TIPO_RECORDATORIO_EVENTO
+
+        elif (
+            datos["estado"] == "pendiente"
+            and not datos["anticipada"]
+            and datos["saldo"] > 0
+        ):
+            grupo = "pago"
+            entrada["tipo"] = TIPO_RECORDATORIO_PAGO
+
+        else:
+            if datos["estado"] == "confirmada":
+                entrada["motivo"] = (
+                    "Está confirmada y debe saldo, pero no es de "
+                    "confirmación anticipada: revisar a mano."
+                )
+            else:
+                entrada["motivo"] = (
+                    f"Estado «{datos['estado']}» sin saldo pendiente: "
+                    "no corresponde ningún recordatorio."
+                )
+
+            resultado["sin_recordatorio"].append(entrada)
+            continue
+
+        # ¿Se puede enviar?
+        if not correo_valido(datos["correo_cliente"]):
+            entrada["motivo"] = "El cliente no tiene un correo válido."
+
+        else:
+            conexion = conectar()
+
+            try:
+                previo = _ultimo_envio_automatico(
+                    conexion, codigo, entrada["tipo"]
+                )
+            finally:
+                conexion.close()
+
+            if previo == "enviado":
+                entrada["motivo"] = "Este recordatorio ya se envió."
+            elif previo == "pendiente":
+                entrada["motivo"] = "Este recordatorio se está enviando."
+            elif previo == "fallido" and not reintentar_fallidos:
+                entrada["motivo"] = (
+                    "El envío anterior falló: revisa Correo > Historial."
+                )
+            else:
+                entrada["accion"] = "enviar"
+
+                if previo == "fallido":
+                    entrada["motivo"] = (
+                        "Se reintentará: el envío anterior falló."
+                    )
+
+        resultado[grupo].append(entrada)
+
+    return resultado
+
+
+# --------------------------------------------------
+# ENVÍO DE LOS RECORDATORIOS (botón de la pestaña Recordatorios)
+# --------------------------------------------------
+
+
+def remitente_listo():
+    """
+    Revisa que el correo remitente y su contraseña estén configurados.
+    Devuelve (True, "") o (False, motivo). No envía nada.
+    """
+
+    try:
+        configuracion = obtener_configuracion_correo()
+
+        if not correo_valido(configuracion["correo_remitente"]):
+            return False, (
+                "Falta configurar el correo remitente en la sección Correo."
+            )
+
+        if not obtener_contrasena(configuracion["correo_remitente"]):
+            return False, (
+                "Falta guardar la contraseña del correo remitente en la "
+                "sección Correo."
+            )
+
+    except (ErrorAlmacenContrasena, ValueError) as error:
+        return False, str(error)
+
+    return True, ""
+
+
+def _fecha_evento_de_reserva(reserva_id):
+    """La fecha del evento de la reserva ('2026-12-31'), o None."""
+
+    conexion = conectar()
+
+    try:
+        fila = conexion.execute(
+            "SELECT fecha_evento FROM reservas WHERE id = ?",
+            (reserva_id,),
+        ).fetchone()
+
+    finally:
+        conexion.close()
+
+    return fila[0] if fila else None
+
+
+def enviar_un_recordatorio(reserva_id, tipo, fecha_esperada):
+    """
+    Envía UN recordatorio (tipo evento o tipo pago) a una reserva.
+
+    Antes de enviar vuelve a comprobar que todo siga igual que cuando se
+    decidió (la fecha del evento, el estado y el saldo de la reserva).
+
+    Devuelve (estado, texto): 'enviado', 'fallido' u 'omitido'. Los
+    errores esperados NO se lanzan: quedan anotados en envios_correo.
+    Puede tardar (conecta con Internet): llamar desde un hilo aparte.
+    """
+
+    if tipo not in (TIPO_RECORDATORIO_EVENTO, TIPO_RECORDATORIO_PAGO):
+        return "omitido", "Tipo de recordatorio desconocido."
+
+    try:
+        datos = obtener_datos_reserva(reserva_id)
+    except ValueError as error:
+        return "omitido", str(error)
+
+    if (
+        _fecha_evento_de_reserva(reserva_id) != fecha_esperada
+        or evento_de_reserva_terminado(reserva_id)
+    ):
+        return "omitido", "El evento ya no corresponde a esa fecha."
+
+    if tipo == TIPO_RECORDATORIO_EVENTO:
+        corresponde = datos["estado"] == "confirmada" and (
+            datos["saldo"] <= 0 or datos["anticipada"]
+        )
+    else:
+        corresponde = (
+            datos["estado"] == "pendiente"
+            and not datos["anticipada"]
+            and datos["saldo"] > 0
+        )
+
+    if not corresponde:
+        return "omitido", (
+            "La reserva cambió y ya no le corresponde este recordatorio."
+        )
+
+    codigo = datos["codigo_reserva"] or f"ID-{reserva_id}"
+    destinatario = datos["correo_cliente"]
+
+    envio_id = _tomar_turno_envio_automatico(
+        reserva_id, codigo, datos["cliente_nombre"], destinatario, tipo
+    )
+
+    if envio_id is None:
+        return "omitido", (
+            "Este recordatorio ya se envió o se está enviando."
+        )
+
+    try:
+        if not correo_valido(destinatario):
+            raise ErrorEnvioCorreo(
+                "El cliente no tiene un correo válido registrado. "
+                "Corrígelo en la sección Clientes."
+            )
+
+        veredicto, motivo = revisar_correo(destinatario)
+
+        if veredicto == "invalido":
+            raise ErrorEnvioCorreo(
+                f"{motivo} Corrígelo con «Editar cliente» en la sección "
+                "Clientes."
+            )
+
+        configuracion = obtener_configuracion_correo()
+
+        contrasena = obtener_contrasena(
+            configuracion["correo_remitente"]
+        )
+
+        if not contrasena:
+            raise ErrorEnvioCorreo(
+                "Todavía no hay una contraseña guardada para el "
+                "correo remitente. Configúrala en la sección Correo."
+            )
+
+        plantilla = obtener_plantilla(tipo)
+        asunto, cuerpo = armar_correo(plantilla, datos["variables"])
+
+        enviar_correo(
+            configuracion, contrasena, destinatario, asunto, cuerpo
+        )
+
+    except (ErrorEnvioCorreo, ErrorAlmacenContrasena, ValueError) \
+            as error:
+        texto = str(error)
+        _cerrar_envio_automatico(envio_id, "fallido", texto)
+        return "fallido", texto
+
+    except Exception as error:
+        texto = f"Ocurrió un error inesperado ({type(error).__name__})."
+        _cerrar_envio_automatico(envio_id, "fallido", texto)
+        return "fallido", texto
+
+    _cerrar_envio_automatico(envio_id, "enviado")
+
+    return "enviado", f"Se envió el recordatorio a {destinatario}."
+
+
+def enviar_recordatorios_ahora(fecha_evento=None):
+    """
+    Envía los recordatorios de los eventos de una fecha (por defecto,
+    mañana). Lo dispara una persona con el botón de la pestaña
+    Recordatorios: NO existe envío automático.
+
+    También reintenta los que fallaron antes. Los que ya se enviaron no
+    se repiten. Pensada para llamarse desde un hilo aparte.
+
+    Devuelve un diccionario:
+      - 'fecha_evento': fecha revisada ('2026-12-31').
+      - 'enviados': códigos de reserva a los que se envió.
+      - 'fallidos': lista de {'codigo', 'cliente', 'texto'}.
+      - 'omitidos': cuántos se saltó porque algo cambió.
+      - 'sin_remitente': motivo si falta configurar el remitente
+        (vacío si todo está bien).
+    """
+
+    resultado = {
+        "fecha_evento": None,
+        "enviados": [],
+        "fallidos": [],
+        "omitidos": 0,
+        "sin_remitente": "",
+    }
+
+    calculo = calcular_recordatorios(fecha_evento, reintentar_fallidos=True)
+    resultado["fecha_evento"] = calculo["fecha_evento"]
+
+    candidatos = [
+        entrada
+        for grupo in ("evento", "pago")
+        for entrada in calculo[grupo]
+        if entrada["accion"] == "enviar"
+    ]
+
+    if not candidatos:
+        return resultado
+
+    listo, motivo = remitente_listo()
+
+    if not listo:
+        # No se intenta ni se anota nada como fallido.
+        resultado["sin_remitente"] = motivo
+        return resultado
+
+    for entrada in candidatos:
+        estado, texto = enviar_un_recordatorio(
+            entrada["reserva_id"],
+            entrada["tipo"],
+            calculo["fecha_evento"],
+        )
+
+        if estado == "enviado":
+            resultado["enviados"].append(entrada["codigo"])
+
+        elif estado == "fallido":
+            resultado["fallidos"].append({
+                "codigo": entrada["codigo"],
+                "cliente": entrada["cliente"],
+                "texto": texto,
+            })
+
+        else:
+            resultado["omitidos"] += 1
+
+    return resultado

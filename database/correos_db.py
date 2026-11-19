@@ -355,3 +355,211 @@ def asegurar_plantilla_abono():
         conexion.close()
 
     return ruta_respaldo
+
+
+# --------------------------------------------------
+# PLANTILLAS DE LOS RECORDATORIOS (1 día antes del evento)
+# --------------------------------------------------
+
+TIPO_RECORDATORIO_EVENTO = "recordatorio_evento"
+
+PLANTILLA_RECORDATORIO_EVENTO_INICIAL = {
+    "asunto": "Recordatorio: tu evento es mañana ({codigo_reserva})",
+    "mensaje": (
+        "Hola {nombre_cliente},\n\n"
+        "Te recordamos que tu evento es mañana.\n\n"
+        "Código de reserva: {codigo_reserva}\n"
+        "Espacio: {espacio}\n"
+        "Fecha del evento: {fecha_evento}"
+    ),
+    "despedida": "¡Te esperamos!",
+    "firma": "Equipo de reservas",
+}
+
+TIPO_RECORDATORIO_PAGO = "recordatorio_pago"
+
+PLANTILLA_RECORDATORIO_PAGO_INICIAL = {
+    "asunto": "Recordatorio: tienes un saldo pendiente por pagar",
+    "mensaje": (
+        "Hola {nombre_cliente},\n\n"
+        "Te recordamos que tu evento es mañana y todavía tienes un "
+        "saldo pendiente por pagar. Cuando completes el pago, te "
+        "enviaremos tu código de reserva.\n\n"
+        "Espacio: {espacio}\n"
+        "Fecha del evento: {fecha_evento}\n"
+        "Monto total: {monto_total}\n"
+        "Total pagado: {total_pagado}\n"
+        "Saldo pendiente: {saldo}"
+    ),
+    "despedida": (
+        "Si ya realizaste el pago o tienes dudas, escríbenos. "
+        "¡Gracias por confiar en nosotros!"
+    ),
+    "firma": "Equipo de reservas",
+}
+
+_PLANTILLAS_RECORDATORIOS = (
+    (TIPO_RECORDATORIO_EVENTO, PLANTILLA_RECORDATORIO_EVENTO_INICIAL),
+    (TIPO_RECORDATORIO_PAGO, PLANTILLA_RECORDATORIO_PAGO_INICIAL),
+)
+
+
+def asegurar_plantillas_recordatorios():
+    """
+    Crea las plantillas de los dos recordatorios si todavía no existen.
+
+    - Si ya existen las dos, no hace nada.
+    - Si falta alguna y la base ya tiene reservas, primero hace un
+      respaldo.
+    - Es seguro ejecutarla cada vez que se abre la aplicación.
+    - Nunca modifica una plantilla existente.
+    """
+
+    conexion = conectar()
+
+    try:
+        existentes = {
+            fila[0]
+            for fila in conexion.execute(
+                "SELECT tipo FROM plantillas_correo"
+            ).fetchall()
+        }
+
+        hay_reservas = conexion.execute(
+            "SELECT COUNT(*) FROM reservas"
+        ).fetchone()[0]
+
+    finally:
+        conexion.close()
+
+    faltantes = [
+        (tipo, plantilla)
+        for tipo, plantilla in _PLANTILLAS_RECORDATORIOS
+        if tipo not in existentes
+    ]
+
+    if not faltantes:
+        _actualizar_pago_sin_editar()
+        return None
+
+    ruta_respaldo = None
+
+    if hay_reservas:
+        ruta_respaldo = crear_respaldo("antes_plantillas_recordatorios")
+
+    conexion = conectar()
+
+    try:
+        for tipo, plantilla in faltantes:
+            conexion.execute(
+                """
+                INSERT OR IGNORE INTO plantillas_correo
+                    (tipo, asunto, mensaje, despedida, firma)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    tipo,
+                    plantilla["asunto"],
+                    plantilla["mensaje"],
+                    plantilla["despedida"],
+                    plantilla["firma"],
+                ),
+            )
+
+        conexion.commit()
+
+    except Exception:
+        conexion.rollback()
+        raise
+
+    finally:
+        conexion.close()
+
+    return ruta_respaldo
+
+
+# --------------------------------------------------
+# MEJORA DEL TEXTO DEL RECORDATORIO DE SALDO PENDIENTE
+# --------------------------------------------------
+
+# Texto con el que la etapa 1 creó este mensaje.
+_PAGO_VERSION_ETAPA1 = {
+    "asunto": "Recordatorio: tienes un saldo pendiente por pagar",
+    "mensaje": (
+        "Hola {nombre_cliente},\n\n"
+        "Te recordamos que tu evento es mañana y todavía tienes un "
+        "saldo pendiente por pagar.\n\n"
+        "Espacio: {espacio}\n"
+        "Fecha del evento: {fecha_evento}\n"
+        "Monto total: {monto_total}\n"
+        "Total pagado: {total_pagado}\n"
+        "Saldo pendiente: {saldo}"
+    ),
+    "despedida": (
+        "Si ya realizaste el pago o tienes dudas, escríbenos. "
+        "¡Gracias por confiar en nosotros!"
+    ),
+    "firma": "Equipo de reservas",
+}
+
+
+def _actualizar_pago_sin_editar():
+    """
+    Cambia el texto del recordatorio de saldo pendiente por la versión
+    nueva (que avisa que al completar el pago llega el código), pero
+    SOLO si el mensaje guardado sigue idéntico al original de la etapa 1.
+    Si alguien ya lo editó en la pantalla Correo, no se toca.
+    """
+
+    campos = ("asunto", "mensaje", "despedida", "firma")
+
+    conexion = conectar()
+
+    try:
+        fila = conexion.execute(
+            """
+            SELECT asunto, mensaje, despedida, firma
+            FROM plantillas_correo
+            WHERE tipo = ?
+            """,
+            (TIPO_RECORDATORIO_PAGO,),
+        ).fetchone()
+
+    finally:
+        conexion.close()
+
+    if fila is None:
+        return None
+
+    if tuple(fila) != tuple(_PAGO_VERSION_ETAPA1[c] for c in campos):
+        return None
+
+    ruta_respaldo = crear_respaldo("antes_actualizar_recordatorio_pago")
+
+    conexion = conectar()
+
+    try:
+        conexion.execute(
+            """
+            UPDATE plantillas_correo
+            SET mensaje = ?,
+                actualizado_en = CURRENT_TIMESTAMP
+            WHERE tipo = ?
+              AND mensaje = ?
+            """,
+            (
+                PLANTILLA_RECORDATORIO_PAGO_INICIAL["mensaje"],
+                TIPO_RECORDATORIO_PAGO,
+                _PAGO_VERSION_ETAPA1["mensaje"],
+            ),
+        )
+        conexion.commit()
+
+    except Exception:
+        conexion.rollback()
+        raise
+
+    finally:
+        conexion.close()
+
+    return ruta_respaldo
