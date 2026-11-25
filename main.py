@@ -82,6 +82,7 @@ from database.correos_config import correo_valido
 from database.correos_db import (
     asegurar_plantilla_abono,
     asegurar_plantilla_anticipada,
+    asegurar_plantilla_deuda_saldada,
     asegurar_plantillas_recordatorios,
     inicializar_tablas_correos,
 )
@@ -3171,14 +3172,30 @@ class VentanaPrincipal(QMainWindow):
             # reserva con el código, así que no se envía ningún correo.
             evento_terminado = evento_de_reserva_terminado(reserva_id)
 
-            if evento_terminado:
+            # Deuda saldada: la reserva ya tenía confirmación
+            # anticipada, o se terminó de pagar después del evento.
+            # Al cliente no le corresponde el correo de pago total
+            # (ya tiene su reserva): recibe el de agradecimiento.
+            deuda_saldada_ahora = (
+                saldada_anticipada
+                or (confirmada_ahora and evento_terminado)
+            )
+
+            if evento_terminado or deuda_saldada_ahora:
                 confirmada_ahora = False
                 saldada_anticipada = False
                 abono_ahora = False
 
             texto_pago = "El pago se guardó correctamente."
 
-            if evento_terminado:
+            if deuda_saldada_ahora:
+                texto_pago += (
+                    "\n\nLa reserva quedó pagada por completo. Se "
+                    "enviará al cliente el correo de agradecimiento "
+                    "por haber pagado su saldo pendiente."
+                )
+
+            elif evento_terminado:
                 texto_pago += (
                     "\n\nEl evento ya terminó, por eso no se envía "
                     "ningún correo al cliente."
@@ -3215,6 +3232,7 @@ class VentanaPrincipal(QMainWindow):
                 confirmada_ahora
                 or saldada_anticipada
                 or abono_ahora
+                or deuda_saldada_ahora
             )
 
             if correo_en_curso:
@@ -3472,6 +3490,7 @@ if __name__ == "__main__":
     asegurar_plantilla_anticipada()
     asegurar_plantilla_abono()
     asegurar_plantillas_recordatorios()
+    asegurar_plantilla_deuda_saldada()
     recuperar_envios_correo_interrumpidos()
     archivar_eventos_vencidos()
     archivar_anticipadas_saldadas()

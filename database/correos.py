@@ -19,10 +19,12 @@ from database.correos_dominio import revisar_correo
 from database.correos_db import (
     PLANTILLA_ABONO_INICIAL,
     PLANTILLA_ANTICIPADA_INICIAL,
+    PLANTILLA_DEUDA_SALDADA_INICIAL,
     PLANTILLA_RECORDATORIO_EVENTO_INICIAL,
     PLANTILLA_RECORDATORIO_PAGO_INICIAL,
     TIPO_ABONO,
     TIPO_ANTICIPADA,
+    TIPO_DEUDA_SALDADA,
     TIPO_RECORDATORIO_EVENTO,
     TIPO_RECORDATORIO_PAGO,
 )
@@ -110,6 +112,18 @@ VARIABLES_EJEMPLO_RECORDATORIO_PAGO = {
 }
 
 
+# Ejemplo para el correo de deuda saldada: ya no queda saldo.
+VARIABLES_EJEMPLO_DEUDA_SALDADA = {
+    "nombre_cliente": "María Pérez",
+    "codigo_reserva": "RES-20261231-ABC123",
+    "fecha_evento": "31/12/2026",
+    "espacio": "Salón Principal",
+    "monto_total": "$150.000",
+    "total_pagado": "$150.000",
+    "saldo": "$0",
+}
+
+
 def variables_ejemplo(tipo=TIPO_CONFIRMACION):
     """Datos inventados para la vista previa del mensaje de ese tipo."""
 
@@ -124,6 +138,9 @@ def variables_ejemplo(tipo=TIPO_CONFIRMACION):
 
     if tipo == TIPO_ANTICIPADA:
         return dict(VARIABLES_EJEMPLO_ANTICIPADA)
+
+    if tipo == TIPO_DEUDA_SALDADA:
+        return dict(VARIABLES_EJEMPLO_DEUDA_SALDADA)
 
     return dict(VARIABLES_EJEMPLO)
 
@@ -291,6 +308,9 @@ def plantilla_original(tipo=TIPO_CONFIRMACION):
 
     if tipo == TIPO_ANTICIPADA:
         return dict(PLANTILLA_ANTICIPADA_INICIAL)
+
+    if tipo == TIPO_DEUDA_SALDADA:
+        return dict(PLANTILLA_DEUDA_SALDADA_INICIAL)
 
     return dict(PLANTILLA_ORIGINAL)
 
@@ -914,7 +934,32 @@ def enviar_correo_confirmacion_automatico(reserva_id):
     #    como anticipada                -> confirmación anticipada
     #  - cualquier otro caso            -> no se envía
     if datos["estado"] == "confirmada" and datos["saldo"] <= 0:
-        tipo = TIPO_CONFIRMACION
+        # Si la reserva venía con confirmación anticipada, o si
+        # el evento ya terminó, el cliente ya tiene su reserva:
+        # se le agradece haber pagado su deuda. Si ya existe un
+        # intento del correo de pago total (por ejemplo, uno
+        # fallido), se mantiene ese para poder reintentarlo.
+        codigo_previo = datos["codigo_reserva"] or f"ID-{reserva_id}"
+
+        conexion_previa = conectar()
+
+        try:
+            envio_previo = _ultimo_envio_automatico(
+                conexion_previa, codigo_previo, TIPO_CONFIRMACION
+            )
+        finally:
+            conexion_previa.close()
+
+        if envio_previo is not None:
+            tipo = TIPO_CONFIRMACION
+
+        elif datos["anticipada"] or evento_de_reserva_terminado(
+            reserva_id
+        ):
+            tipo = TIPO_DEUDA_SALDADA
+
+        else:
+            tipo = TIPO_CONFIRMACION
 
     elif (
         datos["estado"] == "confirmada"
@@ -1012,8 +1057,9 @@ ETIQUETAS_TIPO_ENVIO = {
     TIPO_CONFIRMACION: "Pago completo (con código)",
     TIPO_ANTICIPADA: "Confirmación anticipada (con código)",
     TIPO_ABONO: "Abono (sin código)",
-    TIPO_RECORDATORIO_EVENTO: "Recordatorio: el evento es mañana",
+    TIPO_RECORDATORIO_EVENTO: "Recordatorio: aviso del evento",
     TIPO_RECORDATORIO_PAGO: "Recordatorio: saldo pendiente",
+    TIPO_DEUDA_SALDADA: "Deuda saldada (gracias por pagar)",
 }
 
 ETIQUETAS_ESTADO_ENVIO = {
@@ -1158,10 +1204,16 @@ def _ultimo_envio_automatico(conexion, codigo, tipo):
     return fila[0] if fila else None
 
 
-def calcular_recordatorios(fecha_evento=None, reintentar_fallidos=False):
+def calcular_recordatorios(
+    fecha_evento=None,
+    reintentar_fallidos=False,
+    espacio_id=None,
+):
     """
     Decide a quién le toca cada recordatorio para los eventos de una
-    fecha (por defecto, mañana). SOLO LEE la base: no envía nada.
+    fecha (por defecto, mañana). Si se indica espacio_id, solo mira
+    las reservas de ese evento. Si la fecha ya pasó, no se envía
+    ninguno. SOLO LEE la base: no envía nada.
 
     Devuelve un diccionario con:
       - 'fecha_evento': la fecha revisada ('2026-12-31').
@@ -1192,14 +1244,18 @@ def calcular_recordatorios(fecha_evento=None, reintentar_fallidos=False):
                 WHERE r.fecha_evento = ?
                   AND r.estado != 'cancelada'
                   AND e.activo = 1
+                  AND (? IS NULL OR r.espacio_id = ?)
                 ORDER BY r.id
                 """,
-                (fecha,),
+                (fecha, espacio_id, espacio_id),
             ).fetchall()
         ]
 
     finally:
         conexion.close()
+
+    # Desde el día siguiente al evento ya no se envían recordatorios.
+    evento_pasado = fecha < datetime.now().date().isoformat()
 
     resultado = {
         "fecha_evento": fecha,
@@ -1258,7 +1314,13 @@ def calcular_recordatorios(fecha_evento=None, reintentar_fallidos=False):
             continue
 
         # ¿Se puede enviar?
-        if not correo_valido(datos["correo_cliente"]):
+        if evento_pasado:
+            entrada["motivo"] = (
+                "El evento ya pasó: ya no se pueden enviar "
+                "recordatorios."
+            )
+
+        elif not correo_valido(datos["correo_cliente"]):
             entrada["motivo"] = "El cliente no tiene un correo válido."
 
         else:
@@ -1295,6 +1357,77 @@ def calcular_recordatorios(fecha_evento=None, reintentar_fallidos=False):
 # --------------------------------------------------
 # ENVÍO DE LOS RECORDATORIOS (botón de la pestaña Recordatorios)
 # --------------------------------------------------
+
+
+def listar_eventos_recordatorios():
+    """
+    Eventos para los que todavía se pueden enviar recordatorios: los
+    espacios activos con reservas (no canceladas) cuya fecha es hoy o
+    posterior. Desde el día siguiente al evento ya no aparece.
+    SOLO LEE la base: no envía nada.
+
+    Devuelve una lista (ordenada por fecha) de diccionarios:
+      - 'espacio_id', 'nombre', 'fecha_evento' ('2026-12-31').
+      - 'reservas': cuántas reservas tiene el evento.
+      - 'por_enviar': cuántos recordatorios se enviarían ahora.
+      - 'dias': días que faltan (0 = hoy, 1 = mañana).
+    """
+
+    hoy = datetime.now().date()
+
+    conexion = conectar()
+
+    try:
+        filas = conexion.execute(
+            """
+            SELECT e.id, e.nombre, r.fecha_evento, COUNT(r.id)
+            FROM reservas r
+            JOIN espacios e ON e.id = r.espacio_id
+            WHERE r.fecha_evento >= ?
+              AND r.estado != 'cancelada'
+              AND e.activo = 1
+            GROUP BY e.id, e.nombre, r.fecha_evento
+            ORDER BY r.fecha_evento, e.nombre
+            """,
+            (hoy.isoformat(),),
+        ).fetchall()
+
+    finally:
+        conexion.close()
+
+    eventos = []
+
+    for espacio_id, nombre, fecha, cantidad in filas:
+        try:
+            dias = (
+                datetime.strptime(fecha, "%Y-%m-%d").date() - hoy
+            ).days
+        except (TypeError, ValueError):
+            continue
+
+        calculo = calcular_recordatorios(
+            fecha,
+            reintentar_fallidos=True,
+            espacio_id=espacio_id,
+        )
+
+        por_enviar = sum(
+            1
+            for grupo in ("evento", "pago")
+            for entrada in calculo[grupo]
+            if entrada["accion"] == "enviar"
+        )
+
+        eventos.append({
+            "espacio_id": espacio_id,
+            "nombre": nombre,
+            "fecha_evento": fecha,
+            "reservas": cantidad,
+            "por_enviar": por_enviar,
+            "dias": dias,
+        })
+
+    return eventos
 
 
 def remitente_listo():
@@ -1444,10 +1577,11 @@ def enviar_un_recordatorio(reserva_id, tipo, fecha_esperada):
     return "enviado", f"Se envió el recordatorio a {destinatario}."
 
 
-def enviar_recordatorios_ahora(fecha_evento=None):
+def enviar_recordatorios_ahora(fecha_evento=None, espacio_id=None):
     """
     Envía los recordatorios de los eventos de una fecha (por defecto,
-    mañana). Lo dispara una persona con el botón de la pestaña
+    mañana); con espacio_id, solo los de ese evento. Lo dispara una
+    persona con el botón de la pestaña
     Recordatorios: NO existe envío automático.
 
     También reintenta los que fallaron antes. Los que ya se enviaron no
@@ -1470,7 +1604,11 @@ def enviar_recordatorios_ahora(fecha_evento=None):
         "sin_remitente": "",
     }
 
-    calculo = calcular_recordatorios(fecha_evento, reintentar_fallidos=True)
+    calculo = calcular_recordatorios(
+        fecha_evento,
+        reintentar_fallidos=True,
+        espacio_id=espacio_id,
+    )
     resultado["fecha_evento"] = calculo["fecha_evento"]
 
     candidatos = [

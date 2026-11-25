@@ -364,10 +364,10 @@ def asegurar_plantilla_abono():
 TIPO_RECORDATORIO_EVENTO = "recordatorio_evento"
 
 PLANTILLA_RECORDATORIO_EVENTO_INICIAL = {
-    "asunto": "Recordatorio: tu evento es mañana ({codigo_reserva})",
+    "asunto": "Recordatorio de tu evento ({codigo_reserva})",
     "mensaje": (
         "Hola {nombre_cliente},\n\n"
-        "Te recordamos que tu evento es mañana.\n\n"
+        "Te recordamos los datos de tu próximo evento.\n\n"
         "Código de reserva: {codigo_reserva}\n"
         "Espacio: {espacio}\n"
         "Fecha del evento: {fecha_evento}"
@@ -382,8 +382,8 @@ PLANTILLA_RECORDATORIO_PAGO_INICIAL = {
     "asunto": "Recordatorio: tienes un saldo pendiente por pagar",
     "mensaje": (
         "Hola {nombre_cliente},\n\n"
-        "Te recordamos que tu evento es mañana y todavía tienes un "
-        "saldo pendiente por pagar. Cuando completes el pago, te "
+        "Te recordamos que todavía tienes un saldo pendiente por "
+        "pagar para tu evento. Cuando completes el pago, te "
         "enviaremos tu código de reserva.\n\n"
         "Espacio: {espacio}\n"
         "Fecha del evento: {fecha_evento}\n"
@@ -440,6 +440,7 @@ def asegurar_plantillas_recordatorios():
 
     if not faltantes:
         _actualizar_pago_sin_editar()
+        _actualizar_recordatorios_sin_editar()
         return None
 
     ruta_respaldo = None
@@ -553,6 +554,222 @@ def _actualizar_pago_sin_editar():
                 _PAGO_VERSION_ETAPA1["mensaje"],
             ),
         )
+        conexion.commit()
+
+    except Exception:
+        conexion.rollback()
+        raise
+
+    finally:
+        conexion.close()
+
+    return ruta_respaldo
+
+
+# --------------------------------------------------
+# PLANTILLA DEL CORREO DE DEUDA SALDADA
+# --------------------------------------------------
+
+TIPO_DEUDA_SALDADA = "deuda_saldada"
+
+PLANTILLA_DEUDA_SALDADA_INICIAL = {
+    "asunto": "Gracias por pagar tu saldo pendiente",
+    "mensaje": (
+        "Hola {nombre_cliente},\n\n"
+        "Gracias por pagar el saldo que tenías pendiente. Tu pago "
+        "quedó completado.\n\n"
+        "Código de reserva: {codigo_reserva}\n"
+        "Espacio: {espacio}\n"
+        "Fecha del evento: {fecha_evento}\n"
+        "Monto total: {monto_total}\n"
+        "Total pagado: {total_pagado}\n"
+        "Saldo pendiente: {saldo}"
+    ),
+    "despedida": "¡Gracias por confiar en nosotros!",
+    "firma": "Equipo de reservas",
+}
+
+
+def asegurar_plantilla_deuda_saldada():
+    """
+    Crea la plantilla del correo de deuda saldada si todavía no existe.
+
+    - Si ya existe, no hace nada.
+    - Si falta y la base ya tiene reservas, primero hace un respaldo.
+    - Es seguro ejecutarla cada vez que se abre la aplicación.
+    - Nunca modifica una plantilla existente.
+    """
+
+    conexion = conectar()
+
+    try:
+        existe = conexion.execute(
+            "SELECT 1 FROM plantillas_correo WHERE tipo = ?",
+            (TIPO_DEUDA_SALDADA,),
+        ).fetchone()
+
+        hay_reservas = conexion.execute(
+            "SELECT COUNT(*) FROM reservas"
+        ).fetchone()[0]
+
+    finally:
+        conexion.close()
+
+    if existe:
+        return None
+
+    ruta_respaldo = None
+
+    if hay_reservas:
+        ruta_respaldo = crear_respaldo("antes_plantilla_deuda_saldada")
+
+    conexion = conectar()
+
+    try:
+        conexion.execute(
+            """
+            INSERT OR IGNORE INTO plantillas_correo
+                (tipo, asunto, mensaje, despedida, firma)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                TIPO_DEUDA_SALDADA,
+                PLANTILLA_DEUDA_SALDADA_INICIAL["asunto"],
+                PLANTILLA_DEUDA_SALDADA_INICIAL["mensaje"],
+                PLANTILLA_DEUDA_SALDADA_INICIAL["despedida"],
+                PLANTILLA_DEUDA_SALDADA_INICIAL["firma"],
+            ),
+        )
+        conexion.commit()
+
+    except Exception:
+        conexion.rollback()
+        raise
+
+    finally:
+        conexion.close()
+
+    return ruta_respaldo
+
+
+# --------------------------------------------------
+# TEXTOS DE LOS RECORDATORIOS SIN "MAÑANA"
+# --------------------------------------------------
+
+# Versión anterior de los dos recordatorios (decían "mañana").
+_EVENTO_VERSION_MANANA = {
+    "asunto": "Recordatorio: tu evento es mañana ({codigo_reserva})",
+    "mensaje": (
+        "Hola {nombre_cliente},\n\n"
+        "Te recordamos que tu evento es mañana.\n\n"
+        "Código de reserva: {codigo_reserva}\n"
+        "Espacio: {espacio}\n"
+        "Fecha del evento: {fecha_evento}"
+    ),
+    "despedida": "¡Te esperamos!",
+    "firma": "Equipo de reservas",
+}
+
+_PAGO_VERSION_MANANA = {
+    "asunto": "Recordatorio: tienes un saldo pendiente por pagar",
+    "mensaje": (
+        "Hola {nombre_cliente},\n\n"
+        "Te recordamos que tu evento es mañana y todavía tienes un "
+        "saldo pendiente por pagar. Cuando completes el pago, te "
+        "enviaremos tu código de reserva.\n\n"
+        "Espacio: {espacio}\n"
+        "Fecha del evento: {fecha_evento}\n"
+        "Monto total: {monto_total}\n"
+        "Total pagado: {total_pagado}\n"
+        "Saldo pendiente: {saldo}"
+    ),
+    "despedida": (
+        "Si ya realizaste el pago o tienes dudas, escríbenos. "
+        "¡Gracias por confiar en nosotros!"
+    ),
+    "firma": "Equipo de reservas",
+}
+
+
+def _actualizar_recordatorios_sin_editar():
+    """
+    Cambia el texto de los dos recordatorios por la versión nueva (que
+    ya no dice "mañana"), pero SOLO si el mensaje guardado sigue
+    idéntico al anterior. Si alguien lo editó en la pantalla Correo,
+    no se toca.
+
+    Es seguro ejecutarla cada vez que se abre la aplicación.
+    """
+
+    campos = ("asunto", "mensaje", "despedida", "firma")
+
+    cambios = (
+        (
+            TIPO_RECORDATORIO_EVENTO,
+            _EVENTO_VERSION_MANANA,
+            PLANTILLA_RECORDATORIO_EVENTO_INICIAL,
+        ),
+        (
+            TIPO_RECORDATORIO_PAGO,
+            _PAGO_VERSION_MANANA,
+            PLANTILLA_RECORDATORIO_PAGO_INICIAL,
+        ),
+    )
+
+    conexion = conectar()
+
+    try:
+        pendientes = []
+
+        for tipo, anterior, nueva in cambios:
+            fila = conexion.execute(
+                """
+                SELECT asunto, mensaje, despedida, firma
+                FROM plantillas_correo
+                WHERE tipo = ?
+                """,
+                (tipo,),
+            ).fetchone()
+
+            if fila is None:
+                continue
+
+            if tuple(fila) != tuple(anterior[c] for c in campos):
+                continue
+
+            pendientes.append((tipo, anterior, nueva))
+
+    finally:
+        conexion.close()
+
+    if not pendientes:
+        return None
+
+    ruta_respaldo = crear_respaldo("antes_recordatorios_sin_manana")
+
+    conexion = conectar()
+
+    try:
+        for tipo, anterior, nueva in pendientes:
+            conexion.execute(
+                """
+                UPDATE plantillas_correo
+                SET asunto = ?,
+                    mensaje = ?,
+                    actualizado_en = CURRENT_TIMESTAMP
+                WHERE tipo = ?
+                  AND asunto = ?
+                  AND mensaje = ?
+                """,
+                (
+                    nueva["asunto"],
+                    nueva["mensaje"],
+                    tipo,
+                    anterior["asunto"],
+                    anterior["mensaje"],
+                ),
+            )
+
         conexion.commit()
 
     except Exception:

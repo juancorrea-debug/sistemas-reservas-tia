@@ -260,3 +260,8 @@ respaldos_codigo/
 limpiar_proyecto.py
 actualizar_gitignore.py
 iniciar_con_base_de_prueba.py
+
+# Ejecutables y respaldos locales (el .exe va como Release, no en el repo)
+dist_respaldo/
+*.zip
+.gitignore.respaldo_*
