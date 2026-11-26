@@ -50,6 +50,7 @@ from database.database import (
     listar_reservas_para_pagos,
     listar_pagos,
     obtener_resumen_general,
+    obtener_resumen_inicio,
     actualizar_estado_reserva,
     eliminar_reserva_sin_pagos,
     eliminar_cliente_sin_reservas,
@@ -545,12 +546,16 @@ class VentanaPrincipal(QMainWindow):
         self.label_total_recibido = QLabel("Total recibido: $0")
         self.label_saldo_general = QLabel("Saldo pendiente: $0")
         self.label_cantidad_reservas = QLabel("Reservas activas: 0")
+        self.label_reservas_archivadas = QLabel(
+            "Reservas archivadas: 0"
+        )
 
         for etiqueta in [
             self.label_total_reservado,
             self.label_total_recibido,
             self.label_saldo_general,
             self.label_cantidad_reservas,
+            self.label_reservas_archivadas,
         ]:
             etiqueta.setMinimumHeight(45)
             layout.addWidget(etiqueta)
@@ -564,7 +569,8 @@ class VentanaPrincipal(QMainWindow):
             total_pagado,
             saldo_pendiente,
             cantidad_reservas,
-        ) = obtener_resumen_general()
+            cantidad_archivadas,
+        ) = obtener_resumen_inicio()
 
         self.label_total_reservado.setText(
             f"Total reservado: {formato_pesos(total_reservado)}"
@@ -577,6 +583,9 @@ class VentanaPrincipal(QMainWindow):
         )
         self.label_cantidad_reservas.setText(
             f"Reservas activas: {cantidad_reservas}"
+        )
+        self.label_reservas_archivadas.setText(
+            f"Reservas archivadas: {cantidad_archivadas}"
         )
 
 

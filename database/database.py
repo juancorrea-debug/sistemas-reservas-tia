@@ -1099,6 +1099,57 @@ def obtener_resumen_general():
         conexion.close()
 
 
+def obtener_resumen_inicio():
+    """
+    Totales de la página Inicio: reservas activas + eventos archivados.
+
+    Lo que ya se pagó no desaparece al archivar un evento, así que el
+    Historial también suma. Las reservas canceladas no cuentan, igual
+    que en las activas. El saldo pendiente sale solo de las reservas
+    activas (las deudas de eventos cerrados siguen siendo reservas
+    activas hasta que se pagan).
+
+    Devuelve: total reservado, total recibido, saldo pendiente,
+    cantidad de reservas activas y cantidad de reservas archivadas.
+    """
+
+    (
+        total_reservado,
+        total_pagado,
+        saldo_pendiente,
+        cantidad_activas,
+    ) = obtener_resumen_general()
+
+    conexion = conectar()
+
+    try:
+        (
+            archivado_reservado,
+            archivado_pagado,
+            cantidad_archivadas,
+        ) = conexion.execute(
+            """
+            SELECT
+                COALESCE(SUM(monto_total), 0),
+                COALESCE(SUM(total_pagado), 0),
+                COUNT(id)
+            FROM historial_eventos
+            WHERE COALESCE(estado_original, '') != 'cancelada'
+            """
+        ).fetchone()
+
+    finally:
+        conexion.close()
+
+    return (
+        total_reservado + archivado_reservado,
+        total_pagado + archivado_pagado,
+        saldo_pendiente,
+        cantidad_activas,
+        cantidad_archivadas,
+    )
+
+
 def actualizar_estado_reserva(reserva_id, nuevo_estado):
     """Cambia manualmente el estado de una reserva existente."""
 
