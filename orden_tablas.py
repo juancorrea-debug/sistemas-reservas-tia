@@ -4,6 +4,7 @@ import unicodedata
 from datetime import datetime
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtWidgets import QHeaderView
 
 ASC = Qt.SortOrder.AscendingOrder
 DESC = Qt.SortOrder.DescendingOrder
@@ -190,5 +191,64 @@ class OrdenTabla(QObject):
         tabla.viewport().update()
 
 
+class AnchoColumnas(QObject):
+    """Cada columna mide al menos lo que su contenido; si sobra, se reparte."""
+
+    def __init__(self, tabla):
+        super().__init__(tabla)
+        self.tabla = tabla
+        self.activo = False
+
+        self.reloj = QTimer(self)
+        self.reloj.setSingleShot(True)
+        self.reloj.setInterval(0)
+        self.reloj.timeout.connect(self.ajustar)
+
+        modelo = tabla.model()
+        modelo.dataChanged.connect(self.programar)
+        modelo.rowsInserted.connect(self.programar)
+        modelo.rowsRemoved.connect(self.programar)
+        tabla.installEventFilter(self)
+        tabla.viewport().installEventFilter(self)
+        self.programar()
+
+    def eventFilter(self, objeto, evento):
+        if evento.type() in (QEvent.Type.Show, QEvent.Type.Resize):
+            self.programar()
+        return False
+
+    def programar(self, *args):
+        self.reloj.start()
+
+    def ajustar(self):
+        tabla = self.tabla
+        cabecera = tabla.horizontalHeader()
+        columnas = [
+            c for c in range(tabla.columnCount())
+            if not tabla.isColumnHidden(c)
+        ]
+        if not columnas:
+            return
+
+        if not self.activo:
+            # Las tablas con anchos propios (como Verificar) no se tocan.
+            modo = QHeaderView.ResizeMode
+            if any(cabecera.sectionResizeMode(c) != modo.Stretch
+                   for c in columnas):
+                return
+            cabecera.setSectionResizeMode(modo.Interactive)
+            self.activo = True
+
+        anchos = [
+            max(cabecera.sectionSizeHint(c), tabla.sizeHintForColumn(c)) + 18
+            for c in columnas
+        ]
+        sobra = max(0, tabla.viewport().width() - sum(anchos))
+        extra, resto = divmod(sobra, len(columnas))
+        for i, (columna, ancho) in enumerate(zip(columnas, anchos)):
+            cabecera.resizeSection(columna, ancho + extra + (i < resto))
+
+
 def activar_orden(tabla):
     OrdenTabla(tabla)
+    AnchoColumnas(tabla)
