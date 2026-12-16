@@ -289,3 +289,35 @@ QPushButton#boton_peligro:disabled {
     border: 1px solid #3a424e;
     color: #7c8695;
 }
+
+
+/* -----------------------------------------
+   TARJETAS DE INICIO
+   ----------------------------------------- */
+
+QFrame#tarjeta {
+    background-color: #343a46;
+    border: 1px solid #454c5a;
+    border-radius: 8px;
+}
+
+QLabel#tarjeta_titulo {
+    color: #b8c1cf;
+    font-size: 15px;
+}
+
+QLabel#tarjeta_valor,
+QLabel#tarjeta_recibido,
+QLabel#tarjeta_pendiente {
+    color: #ffffff;
+    font-size: 30px;
+    font-weight: bold;
+}
+
+QLabel#tarjeta_recibido {
+    color: #6fd08c;
+}
+
+QLabel#tarjeta_pendiente {
+    color: #f2b84b;
+}

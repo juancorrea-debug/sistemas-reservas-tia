@@ -575,6 +575,8 @@ class VentanaPrincipal(QMainWindow):
     
 
     def crear_pagina_inicio(self):
+        from PySide6.QtWidgets import QFrame, QGridLayout
+
         pagina = QWidget()
         layout = QVBoxLayout(pagina)
 
@@ -584,27 +586,50 @@ class VentanaPrincipal(QMainWindow):
             "Aquí puedes revisar el estado general de las reservas "
             "y los pagos registrados."
         )
+        bienvenida.setObjectName("descripcion_pagina")
         bienvenida.setWordWrap(True)
         layout.addWidget(bienvenida)
+        layout.addSpacing(12)
 
-        self.label_total_reservado = QLabel("Total reservado: $0")
-        self.label_total_recibido = QLabel("Total recibido: $0")
-        self.label_saldo_general = QLabel("Saldo pendiente: $0")
-        self.label_cantidad_reservas = QLabel("Reservas activas: 0")
-        self.label_reservas_archivadas = QLabel(
-            "Reservas archivadas: 0"
+        cuadricula = QGridLayout()
+        cuadricula.setSpacing(14)
+
+        def crear_tarjeta(titulo, nombre_valor, fila, columna):
+            tarjeta = QFrame()
+            tarjeta.setObjectName("tarjeta")
+            contenido = QVBoxLayout(tarjeta)
+            contenido.setContentsMargins(20, 16, 20, 16)
+
+            etiqueta = QLabel(titulo)
+            etiqueta.setObjectName("tarjeta_titulo")
+            valor = QLabel("0")
+            valor.setObjectName(nombre_valor)
+
+            contenido.addWidget(etiqueta)
+            contenido.addWidget(valor)
+            cuadricula.addWidget(tarjeta, fila, columna)
+            return valor
+
+        self.label_total_reservado = crear_tarjeta(
+            "Total reservado", "tarjeta_valor", 0, 0
+        )
+        self.label_total_recibido = crear_tarjeta(
+            "Total recibido", "tarjeta_recibido", 0, 1
+        )
+        self.label_saldo_general = crear_tarjeta(
+            "Saldo pendiente", "tarjeta_pendiente", 0, 2
+        )
+        self.label_cantidad_reservas = crear_tarjeta(
+            "Reservas activas", "tarjeta_valor", 1, 0
+        )
+        self.label_reservas_archivadas = crear_tarjeta(
+            "Reservas archivadas", "tarjeta_valor", 1, 1
         )
 
-        for etiqueta in [
-            self.label_total_reservado,
-            self.label_total_recibido,
-            self.label_saldo_general,
-            self.label_cantidad_reservas,
-            self.label_reservas_archivadas,
-        ]:
-            etiqueta.setMinimumHeight(45)
-            layout.addWidget(etiqueta)
+        for columna in range(3):
+            cuadricula.setColumnStretch(columna, 1)
 
+        layout.addLayout(cuadricula)
         layout.addStretch()
         return pagina
 
@@ -617,24 +642,11 @@ class VentanaPrincipal(QMainWindow):
             cantidad_archivadas,
         ) = obtener_resumen_inicio()
 
-        self.label_total_reservado.setText(
-            f"Total reservado: {formato_pesos(total_reservado)}"
-        )
-        self.label_total_recibido.setText(
-            f"Total recibido: {formato_pesos(total_pagado)}"
-        )
-        self.label_saldo_general.setText(
-            f"Saldo pendiente: {formato_pesos(saldo_pendiente)}"
-        )
-        self.label_cantidad_reservas.setText(
-            f"Reservas activas: {cantidad_reservas}"
-        )
-        self.label_reservas_archivadas.setText(
-            f"Reservas archivadas: {cantidad_archivadas}"
-        )
-
-
-
+        self.label_total_reservado.setText(formato_pesos(total_reservado))
+        self.label_total_recibido.setText(formato_pesos(total_pagado))
+        self.label_saldo_general.setText(formato_pesos(saldo_pendiente))
+        self.label_cantidad_reservas.setText(str(cantidad_reservas))
+        self.label_reservas_archivadas.setText(str(cantidad_archivadas))
 
     # --------------------------------------------------
     # CLIENTES
