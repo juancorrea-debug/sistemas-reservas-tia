@@ -3149,19 +3149,27 @@ class VentanaPrincipal(QMainWindow):
         layout.addLayout(filtro_evento_layout)
 
 
-        self.tabla_pagos = self.crear_tabla(
-            [
-                "ID",
-                "Código de reserva",
-                "Cliente",
-                "Evento / espacio",
-                "Monto",
-                "Método",
-                "Fecha de pago",
-            ]
-        )
-        self.conectar_doble_clic_cliente(self.tabla_pagos, 2)
-        layout.addWidget(self.tabla_pagos)
+        self.pestanas_pagos = QTabWidget()
+        columnas_pagos = [
+            "ID",
+            "Código de reserva",
+            "Cliente",
+            "Evento / espacio",
+            "Monto",
+            "Método",
+            "Fecha de pago",
+        ]
+        self.tabla_pagos = self.crear_tabla(columnas_pagos)
+        self.tabla_pagos_archivados = self.crear_tabla(columnas_pagos)
+
+        for tabla, nombre in (
+            (self.tabla_pagos, "Actuales"),
+            (self.tabla_pagos_archivados, "Archivados"),
+        ):
+            self.conectar_doble_clic_cliente(tabla, 2)
+            self.pestanas_pagos.addTab(tabla, nombre)
+
+        layout.addWidget(self.pestanas_pagos, 1)
 
         self.combo_reserva_pago.currentIndexChanged.connect(
             self.actualizar_saldo_pago
@@ -3550,50 +3558,57 @@ class VentanaPrincipal(QMainWindow):
                 if pago[3] == evento_seleccionado
             ]
 
-        self.tabla_pagos.setRowCount(len(pagos))
+        # Los pagos archivados llegan con ID negativo (ver listar_pagos).
+        grupos = (
+            (self.tabla_pagos, "Actuales",
+             [pago for pago in pagos if pago[0] > 0]),
+            (self.tabla_pagos_archivados, "Archivados",
+             [pago for pago in pagos if pago[0] < 0]),
+        )
 
-        for fila, pago in enumerate(pagos):
-            (
-                pago_id,
-                codigo,
-                cliente,
-                evento,
-                monto,
-                metodo,
-                fecha,
-                cliente_id,
-                telefono_historico,
-                correo_historico,
-            ) = pago
-
-            # Los pagos archivados llegan con ID negativo (ver listar_pagos).
-            texto_id = (
-                f"Archivado {abs(pago_id)}" if pago_id < 0 else pago_id
+        for posicion, (tabla, nombre, lista) in enumerate(grupos):
+            self.pestanas_pagos.setTabText(
+                posicion, f"{nombre} ({len(lista)})"
             )
+            tabla.setRowCount(len(lista))
 
-            valores = [
-                texto_id,
-                codigo,
-                cliente,
-                evento,
-                formato_pesos(monto),
-                metodo or "No especificado",
-                fecha,
-            ]
+            for fila, pago in enumerate(lista):
+                (
+                    pago_id,
+                    codigo,
+                    cliente,
+                    evento,
+                    monto,
+                    metodo,
+                    fecha,
+                    cliente_id,
+                    telefono_historico,
+                    correo_historico,
+                ) = pago
 
-            self.agregar_fila_tabla(self.tabla_pagos, fila, valores)
+                valores = [
+                    f"Archivado {abs(pago_id)}" if pago_id < 0 else pago_id,
+                    codigo,
+                    cliente,
+                    evento,
+                    formato_pesos(monto),
+                    metodo or "No especificado",
+                    fecha,
+                ]
 
-            self.marcar_celda_cliente(
-                self.tabla_pagos,
-                fila,
-                2,
-                {
-                    "cliente_id": cliente_id,
-                    "nombre": cliente,
-                    "telefono": telefono_historico,
-                    "correo": correo_historico,
-                },
-            )
+                self.agregar_fila_tabla(tabla, fila, valores)
+
+                self.marcar_celda_cliente(
+                    tabla,
+                    fila,
+                    2,
+                    {
+                        "cliente_id": cliente_id,
+                        "nombre": cliente,
+                        "telefono": telefono_historico,
+                        "correo": correo_historico,
+                    },
+                )
 
 
 
