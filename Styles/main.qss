@@ -321,3 +321,29 @@ QLabel#tarjeta_recibido {
 QLabel#tarjeta_pendiente {
     color: #f2b84b;
 }
+
+
+/* -----------------------------------------
+   PESTAÑAS
+   ----------------------------------------- */
+
+QTabWidget::pane {
+    background-color: #252a32;
+    border: 1px solid #454c5a;
+}
+
+QTabWidget QStackedWidget {
+    background-color: #252a32;
+}
+
+QTabBar::tab {
+    background-color: #2b313b;
+    color: #b8c1cf;
+    border: 1px solid #454c5a;
+    padding: 7px 14px;
+}
+
+QTabBar::tab:selected {
+    background-color: #3f5f87;
+    color: #ffffff;
+}
