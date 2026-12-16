@@ -1,4 +1,3 @@
-```css
 /* -----------------------------------------
    VENTANA PRINCIPAL
    ----------------------------------------- */
@@ -152,7 +151,141 @@ QMessageBox QLabel {
     color: #ffffff;
 }
 
+
 QMessageBox QPushButton {
     background-color: #465365;
     color: #ffffff;
-    border: 1px solid #5b
+    border: 1px solid #5b6a7f;
+    border-radius: 6px;
+    padding: 8px 18px;
+    min-width: 80px;
+}
+
+QMessageBox QPushButton:hover {
+    background-color: #566a82;
+}
+
+
+/* PARCHE: barras de desplazamiento */
+QScrollBar::add-page:vertical,
+QScrollBar::sub-page:vertical {
+    background: transparent;
+}
+
+QScrollBar:horizontal {
+    background-color: #252a32;
+    height: 12px;
+    margin: 0;
+}
+
+QScrollBar::handle:horizontal {
+    background-color: #566170;
+    min-width: 25px;
+    border-radius: 5px;
+}
+
+QScrollBar::handle:horizontal:hover {
+    background-color: #75849a;
+}
+
+QScrollBar::add-line:horizontal,
+QScrollBar::sub-line:horizontal {
+    width: 0;
+}
+
+QScrollBar::add-page:horizontal,
+QScrollBar::sub-page:horizontal {
+    background: transparent;
+}
+
+
+/* PARCHE: botón activo del menú */
+QPushButton[activo="true"] {
+    background-color: #3f5f86;
+    border: 1px solid #91b9e5;
+    border-left: 5px solid #91b9e5;
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: bold;
+}
+
+QPushButton[activo="true"]:hover {
+    background-color: #486d99;
+}
+
+
+/* PARCHE: campos desplegables y numericos */
+QComboBox,
+QSpinBox,
+QDoubleSpinBox,
+QDateEdit {
+    background-color: #343b46;
+    color: #ffffff;
+    border: 1px solid #505b69;
+    border-radius: 5px;
+    padding: 9px;
+    selection-background-color: #58799d;
+    selection-color: #ffffff;
+}
+
+QComboBox:focus,
+QSpinBox:focus,
+QDoubleSpinBox:focus,
+QDateEdit:focus {
+    border: 1px solid #91b9e5;
+}
+
+QComboBox QAbstractItemView {
+    background-color: #2c323c;
+    color: #f5f7fa;
+    border: 1px solid #505b69;
+    selection-background-color: #465d78;
+    selection-color: #ffffff;
+    outline: 0;
+}
+
+
+/* PARCHE: encabezado de tablas */
+QHeaderView {
+    background-color: #202630;
+}
+
+
+/* PARCHE: botones principales, de peligro y deshabilitados */
+QPushButton#boton_principal {
+    background-color: #2e6b57;
+    border: 1px solid #4a9a80;
+    font-weight: bold;
+}
+
+QPushButton#boton_principal:hover {
+    background-color: #38806a;
+    border: 1px solid #6bbfa3;
+}
+
+QPushButton#boton_principal:pressed {
+    background-color: #25574a;
+}
+
+QPushButton#boton_peligro {
+    background-color: #4a2f35;
+    border: 1px solid #7a434d;
+    color: #ffdfe3;
+}
+
+QPushButton#boton_peligro:hover {
+    background-color: #5e3a42;
+    border: 1px solid #a85a68;
+}
+
+QPushButton#boton_peligro:pressed {
+    background-color: #3a252a;
+}
+
+QPushButton:disabled,
+QPushButton#boton_principal:disabled,
+QPushButton#boton_peligro:disabled {
+    background-color: #2b3038;
+    border: 1px solid #3a424e;
+    color: #7c8695;
+}

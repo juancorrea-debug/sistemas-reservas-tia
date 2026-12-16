@@ -4,7 +4,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QObject, Qt, Signal
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -89,6 +89,7 @@ from database.correos_db import (
 )
 from database.correos_dominio import corregir_correo, revisar_correo
 from aviso_celdas import AvisoTextoCortado
+from orden_tablas import activar_orden
 from pantalla_correo import PaginaCorreo
 
 
@@ -341,6 +342,8 @@ class VentanaPrincipal(QMainWindow):
             ("Historial", 5),
         ]
 
+        self.botones_menu = {}
+
         for nombre, indice in secciones:
             boton = QPushButton(nombre)
             boton.setMinimumHeight(42)
@@ -348,12 +351,15 @@ class VentanaPrincipal(QMainWindow):
                 lambda checked=False, i=indice: self.paginas.setCurrentIndex(i)
             )
             menu.addWidget(boton)
+            self.botones_menu[indice] = boton
 
         menu.addStretch()
 
         self.paginas.currentChanged.connect(
             self._al_cambiar_pagina
         )
+        self.paginas.currentChanged.connect(self._marcar_menu_activo)
+        self._marcar_menu_activo(self.paginas.currentIndex())
 
         layout_principal.addLayout(menu, 1)
         layout_principal.addWidget(self.paginas, 5)
@@ -373,6 +379,9 @@ class VentanaPrincipal(QMainWindow):
         if ruta_estilos.exists():
             with open(ruta_estilos, "r", encoding="utf-8") as archivo:
                 self.setStyleSheet(archivo.read())
+
+        # Alinear las etiquetas de los formularios con sus campos (ya con los estilos).
+        QTimer.singleShot(0, self._alinear_formularios)
 
     # --------------------------------------------------
     # FUNCIONES GENERALES
@@ -397,7 +406,43 @@ class VentanaPrincipal(QMainWindow):
         tabla.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Stretch
         )
+        activar_orden(tabla)
         return tabla
+
+    def _poner_punto_estado(self, tabla, fila, columna, estado):
+        """Agrega un punto de color al lado del estado de una reserva."""
+        texto = (estado or "").lower()
+
+        if texto.startswith("confirmada (anticipada"):
+            color = "#5b9bd5"
+        elif texto.startswith("confirmada"):
+            color = "#4caf7d"
+        elif texto.startswith("pendiente"):
+            color = "#e0b04a"
+        elif texto.startswith("cancelada"):
+            color = "#d9626b"
+        else:
+            return
+
+        item = tabla.item(fila, columna)
+        if item is None:
+            return
+
+        if not hasattr(self, "_iconos_estado"):
+            self._iconos_estado = {}
+
+        if color not in self._iconos_estado:
+            pixmap = QPixmap(16, 16)
+            pixmap.fill(Qt.GlobalColor.transparent)
+            pintor = QPainter(pixmap)
+            pintor.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pintor.setPen(Qt.PenStyle.NoPen)
+            pintor.setBrush(QColor(color))
+            pintor.drawEllipse(3, 3, 10, 10)
+            pintor.end()
+            self._iconos_estado[color] = QIcon(pixmap)
+
+        item.setIcon(self._iconos_estado[color])
 
     def agregar_fila_tabla(self, tabla, fila, valores):
         for columna, valor in enumerate(valores):
@@ -625,6 +670,7 @@ class VentanaPrincipal(QMainWindow):
         layout.addLayout(formulario)
 
         boton_guardar = QPushButton("Guardar cliente")
+        boton_guardar.setObjectName("boton_principal")
         boton_guardar.setMinimumHeight(40)
         boton_guardar.clicked.connect(self.guardar_cliente_desde_formulario)
         layout.addWidget(boton_guardar)
@@ -646,6 +692,7 @@ class VentanaPrincipal(QMainWindow):
             "Eliminar cliente seleccionado"
         )
         boton_eliminar_cliente.setMinimumHeight(40)
+        boton_eliminar_cliente.setObjectName("boton_peligro")
         boton_eliminar_cliente.clicked.connect(
             self.eliminar_cliente_seleccionado
         )
@@ -1062,6 +1109,7 @@ class VentanaPrincipal(QMainWindow):
         self.espacio_id_edicion = None
 
         boton_guardar = QPushButton("Guardar espacio nuevo")
+        boton_guardar.setObjectName("boton_principal")
         boton_guardar.setMinimumHeight(40)
         boton_guardar.clicked.connect(
             self.guardar_espacio_desde_formulario
@@ -1104,6 +1152,7 @@ class VentanaPrincipal(QMainWindow):
             "Cerrar y limpiar evento seleccionado"
         )
         boton_eliminar_espacio.setMinimumHeight(40)
+        boton_eliminar_espacio.setObjectName("boton_peligro")
         boton_eliminar_espacio.clicked.connect(
             self.eliminar_espacio_seleccionado
         )
@@ -1527,6 +1576,7 @@ class VentanaPrincipal(QMainWindow):
         )
 
         boton_guardar = QPushButton("Crear reserva")
+        boton_guardar.setObjectName("boton_principal")
         boton_guardar.setMinimumHeight(40)
         boton_guardar.clicked.connect(
             self.guardar_reserva_desde_formulario
@@ -1547,6 +1597,7 @@ class VentanaPrincipal(QMainWindow):
             "Cancelar reserva seleccionada"
         )
         boton_cancelar.setMinimumHeight(40)
+        boton_cancelar.setObjectName("boton_peligro")
         boton_cancelar.clicked.connect(
             lambda: self.cambiar_estado_reserva("cancelada")
         )
@@ -1559,12 +1610,21 @@ class VentanaPrincipal(QMainWindow):
             "Eliminar reserva cancelada seleccionada"
         )
         boton_eliminar.setMinimumHeight(40)
+        boton_eliminar.setObjectName("boton_peligro")
         boton_eliminar.clicked.connect(
             self.eliminar_reserva_cancelada
         )
         layout.addWidget(boton_eliminar)
 
-        layout.addWidget(QLabel("Reservas por espacio"))
+        layout.addWidget(
+            QLabel(
+                "Reservas por espacio &nbsp;&nbsp;&nbsp;&nbsp; "
+                "<span style='color:#4caf7d'>&#9679;</span> Confirmada &nbsp;&nbsp; "
+                "<span style='color:#e0b04a'>&#9679;</span> Pendiente &nbsp;&nbsp; "
+                "<span style='color:#5b9bd5'>&#9679;</span> Anticipada &nbsp;&nbsp; "
+                "<span style='color:#d9626b'>&#9679;</span> Cancelada"
+            )
+        )
 
         self.pestanas_reservas = QTabWidget()
         self.tablas_reservas = {}
@@ -1862,6 +1922,7 @@ class VentanaPrincipal(QMainWindow):
                     valores,
                 )
                 self.marcar_celda_cliente(tabla, indice, 2, datos_cliente)
+                self._poner_punto_estado(tabla, indice, 9, valores[9])
 
         # Restaurar la pestaña anterior si sigue existiendo
         indice_anterior = self.pestanas_reservas.indexOf(
@@ -2286,6 +2347,35 @@ class VentanaPrincipal(QMainWindow):
         )
         cabecera.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         cabecera.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+
+    def _alinear_formularios(self):
+        """Centra cada etiqueta de los formularios con la altura de su campo."""
+        for formulario in self.findChildren(QFormLayout):
+            for fila in range(formulario.rowCount()):
+                etiqueta = formulario.itemAt(fila, QFormLayout.ItemRole.LabelRole)
+                campo = formulario.itemAt(fila, QFormLayout.ItemRole.FieldRole)
+                if etiqueta is None or campo is None:
+                    continue
+
+                widget_etiqueta = etiqueta.widget()
+                if not isinstance(widget_etiqueta, QLabel):
+                    continue
+
+                widget_campo = campo.widget()
+                if widget_campo is not None:
+                    widget_campo.ensurePolished()
+
+                widget_etiqueta.setAlignment(
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+                )
+                widget_etiqueta.setMinimumHeight(campo.sizeHint().height())
+
+    def _marcar_menu_activo(self, indice):
+        """Resalta en el menú lateral el botón de la página que está abierta."""
+        for indice_boton, boton in self.botones_menu.items():
+            boton.setProperty("activo", indice_boton == indice)
+            boton.style().unpolish(boton)
+            boton.style().polish(boton)
 
     def _al_cambiar_pagina(self, indice):
         """Recarga los datos cada vez que se abre la página Verificar."""
@@ -3018,6 +3108,7 @@ class VentanaPrincipal(QMainWindow):
         layout.addLayout(formulario)
 
         boton_guardar = QPushButton("Registrar pago")
+        boton_guardar.setObjectName("boton_principal")
         boton_guardar.setMinimumHeight(40)
         boton_guardar.clicked.connect(
             self.guardar_pago_desde_formulario

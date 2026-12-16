@@ -32,6 +32,14 @@ def _carpeta_datos():
 DATABASE_DIR = _carpeta_datos()
 DATABASE_FILE = DATABASE_DIR / "reservas.db"
 
+# Solo para demostraciones y capturas de pantalla: si existe la
+# variable de entorno RESERVAS_DB_DEMO, se usa esa base de datos en
+# lugar de la real. En el uso normal no existe y no cambia nada.
+_base_demo = os.environ.get("RESERVAS_DB_DEMO")
+if _base_demo:
+    DATABASE_FILE = Path(_base_demo).resolve()
+    DATABASE_DIR = DATABASE_FILE.parent
+
 
 def conectar():
     """Abre una conexión con la base de datos."""
