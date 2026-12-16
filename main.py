@@ -3566,8 +3566,13 @@ class VentanaPrincipal(QMainWindow):
                 correo_historico,
             ) = pago
 
+            # Los pagos archivados llegan con ID negativo (ver listar_pagos).
+            texto_id = (
+                f"Archivado {abs(pago_id)}" if pago_id < 0 else pago_id
+            )
+
             valores = [
-                pago_id,
+                texto_id,
                 codigo,
                 cliente,
                 evento,
